@@ -1651,7 +1651,7 @@ private struct SettingsView: View {
 
 // MARK: - Shared Thumbnail Loader
 
-private struct RemoteThumbnailView: View {
+struct RemoteThumbnailView: View {
     let url: URL?
     let fallbackSymbol: String
 
