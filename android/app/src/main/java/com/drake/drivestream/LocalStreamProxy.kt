@@ -3,9 +3,11 @@ package com.drake.drivestream
 import android.content.Context
 import android.net.Uri
 import android.webkit.CookieManager
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -264,7 +266,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         var attempt = 0
         while (attempt < 2) {
             val token = try {
-                if (attempt == 0) authManager.getValidAccessToken() else authManager.refreshAccessToken()
+                if (attempt == 0) authManager.getValidAccessToken() else runBlocking(Dispatchers.IO) { authManager.refreshAccessToken() }
             } catch (e: Exception) {
                 _lastProxyStatus.value = "OAuth token error: ${e.message ?: "unauthorized"}"
                 return null
@@ -444,7 +446,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         var attempt = 0
         while (attempt < 2) {
             val token = try {
-                if (attempt == 0) authManager.getValidAccessToken() else authManager.refreshAccessToken()
+                if (attempt == 0) authManager.getValidAccessToken() else runBlocking(Dispatchers.IO) { authManager.refreshAccessToken() }
             } catch (e: Exception) {
                 _lastProxyStatus.value = "OAuth token error: ${e.message ?: "unauthorized"}"
                 writeSimpleResponse(socket.getOutputStream(), 401, "Unauthorized")
