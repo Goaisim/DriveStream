@@ -409,6 +409,29 @@ class MetadataService private constructor(context: Context) {
         )
     }
 
+    suspend fun seasonEpisodes(showTitle: String, season: Int): Map<Int, ShowMetadata> {
+        val showKey = normalizedShowKey(showTitle)
+        if (showKey.isEmpty() || season <= 0) return emptyMap()
+        val show = resolveShow(query = showTitle, showKey = showKey, isMovie = false, year = null)
+            ?: return emptyMap()
+        val prefix = "S${season}E"
+        val out = linkedMapOf<Int, ShowMetadata>()
+        for ((key, ep) in show.episodes) {
+            if (!key.startsWith(prefix)) continue
+            val epNum = key.removePrefix(prefix).toIntOrNull() ?: continue
+            out[epNum] = ShowMetadata(
+                title = show.name,
+                episodeTitle = ep.name.ifBlank { String.format(Locale.US, "S%02dE%02d", season, epNum) },
+                overview = ep.summary,
+                posterUrl = show.posterUrl,
+                stillUrl = ep.stillUrl ?: show.posterUrl,
+                season = season,
+                episode = epNum
+            )
+        }
+        return out
+    }
+
     suspend fun searchShowCandidates(query: String): List<CoverSearchResult> = coroutineScope {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return@coroutineScope emptyList()

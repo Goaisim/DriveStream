@@ -43,7 +43,9 @@ final class LocalStreamProxy: ObservableObject {
     private var inFlightBlocks: Set<String> = []
     private var inFlightWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var fileSizes: [String: Int64] = [:]
-    private var isoTitleCache: [String: [IsoTitleSet]] = [:]
+    private var isoStructureCache: [String: IsoDiscStructure] = [:]
+    private var isoCatalogCache: [String: DvdDiscCatalog] = [:]
+    private var isoAllPgcsCache: [String: [Int: [DvdPgcItem]]] = [:]
 
     private init() {}
 
@@ -93,6 +95,11 @@ final class LocalStreamProxy: ObservableObject {
         return URL(string: "http://127.0.0.1:\(port)/vob/\(encoded)/\(String(format: "%02d", vtsNumber)).vob")
     }
 
+    func virtualPgcURL(for fileId: String, vtsNumber: Int, pgcIndex: Int, port: Int = Int(LocalStreamProxy.port)) -> URL? {
+        let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        return URL(string: "http://127.0.0.1:\(port)/iso/\(encoded)/vts/\(vtsNumber)/pgc/\(pgcIndex).vob")
+    }
+
     func clearCache() {
         let waiters = resetCacheState()
         for waiter in waiters {
@@ -107,15 +114,69 @@ final class LocalStreamProxy: ObservableObject {
         cacheOrder.removeAll()
         cachedBytes = 0
         activeCacheFileId = nil
-        isoTitleCache.removeAll()
+        isoStructureCache.removeAll()
+        isoCatalogCache.removeAll()
+        isoAllPgcsCache.removeAll()
         let pending = inFlightWaiters.values.flatMap { $0 }
         inFlightWaiters.removeAll()
         return pending
     }
 
     func scanIsoTitles(fileId: String, includeSmall: Bool = false) async throws -> [IsoTitleSet] {
-        if let cached = cachedTitlesLocked(for: fileId) {
-            return includeSmall ? cached : cached.filter { $0.totalBytes >= Self.minIsoTitleBytes }
+        let structure = try await scanIsoStructure(fileId: fileId)
+        let titles = structure.titles
+        return includeSmall ? titles : titles.filter { $0.totalBytes >= Self.minIsoTitleBytes }
+    }
+
+    func scanDiscCatalog(fileId: String) async throws -> DvdDiscCatalog {
+        if let cached = cachedCatalogLocked(for: fileId) {
+            return cached
+        }
+        let structure = try await scanIsoStructure(fileId: fileId)
+        publishStatus("Parsing DVD .IFO episode tables…")
+
+        var pgcsByVts: [Int: [DvdPgcItem]] = [:]
+        for title in structure.titles {
+            let vtsNum = title.vtsNumber
+            guard let ifoSegs = structure.ifosByVts[vtsNum], !ifoSegs.isEmpty else { continue }
+            let ifoSize = ifoSegs.reduce(Int64(0)) { $0 + $1.byteLength }
+            guard ifoSize >= 0x204, ifoSize <= 4 * 1024 * 1024 else { continue }
+            var ifoData = Data()
+            ifoData.reserveCapacity(Int(ifoSize))
+            for seg in ifoSegs {
+                let chunk = try await readIsoBytes(fileId: fileId, offset: seg.byteOffset, length: Int(seg.byteLength))
+                ifoData.append(chunk)
+            }
+            let parsed = DvdIfoParser.parseVtsIfo(vtsNumber: vtsNum, data: ifoData, vtsTotalBytes: title.totalBytes)
+            if !parsed.isEmpty {
+                pgcsByVts[vtsNum] = parsed
+            }
+        }
+
+        let catalog = DvdIfoParser.buildDiscCatalog(fileId: fileId, pgcsByVts: pgcsByVts)
+        storeCatalogLocked(catalog, allPgcs: pgcsByVts, for: fileId)
+        publishStatus("Disc ready: \(catalog.episodes.count) ep, \(catalog.extras.count) extras")
+        return catalog
+    }
+
+    fileprivate func resolvePgcStreamSegments(fileId: String, vtsNumber: Int, pgcIndex: Int) async throws -> (pgc: DvdPgcItem, segments: [IsoVobSegment], totalBytes: Int64)? {
+        let structure = try await scanIsoStructure(fileId: fileId)
+        _ = try await scanDiscCatalog(fileId: fileId)
+        guard let title = structure.titles.first(where: { $0.vtsNumber == vtsNumber }) else {
+            return nil
+        }
+        guard let pgc = cachedPgcLocked(fileId: fileId, vtsNumber: vtsNumber, pgcIndex: pgcIndex) else {
+            return nil
+        }
+        let slices = Self.mapCellsToIsoSegments(cells: pgc.cells, vtsSegments: title.segments)
+        let total = slices.reduce(Int64(0)) { $0 + $1.byteLength }
+        guard total > 0 else { return nil }
+        return (pgc, slices, total)
+    }
+
+    private func scanIsoStructure(fileId: String) async throws -> IsoDiscStructure {
+        if let cached = cachedStructureLocked(for: fileId) {
+            return cached
         }
 
         ensureCacheForFile(fileId: fileId)
@@ -127,26 +188,74 @@ final class LocalStreamProxy: ObservableObject {
             return try await self.readIsoBytes(fileId: fileId, offset: offset, length: length)
         }
 
-        let titles = try await reader.scanTitleSets()
-        storeTitlesLocked(titles, for: fileId)
-
-        let filtered = includeSmall ? titles : titles.filter { $0.totalBytes >= Self.minIsoTitleBytes }
-        publishStatus(filtered.isEmpty ? "No DVD title VOBs found" : "Found \(filtered.count) DVD title(s)")
-        return filtered
+        let structure = try await reader.scanStructure()
+        storeStructureLocked(structure, for: fileId)
+        return structure
     }
 
-    private func cachedTitlesLocked(for fileId: String) -> [IsoTitleSet]? {
+    private func cachedStructureLocked(for fileId: String) -> IsoDiscStructure? {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        return isoTitleCache[fileId]
+        return isoStructureCache[fileId]
     }
 
-    private func storeTitlesLocked(_ titles: [IsoTitleSet], for fileId: String) {
+    private func storeStructureLocked(_ structure: IsoDiscStructure, for fileId: String) {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         if activeCacheFileId == fileId || activeCacheFileId == nil {
-            isoTitleCache[fileId] = titles
+            isoStructureCache[fileId] = structure
         }
+    }
+
+    private func cachedCatalogLocked(for fileId: String) -> DvdDiscCatalog? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return isoCatalogCache[fileId]
+    }
+
+    private func storeCatalogLocked(_ catalog: DvdDiscCatalog, allPgcs: [Int: [DvdPgcItem]], for fileId: String) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if activeCacheFileId == fileId || activeCacheFileId == nil {
+            isoCatalogCache[fileId] = catalog
+            isoAllPgcsCache[fileId] = allPgcs
+        }
+    }
+
+    private func cachedPgcLocked(fileId: String, vtsNumber: Int, pgcIndex: Int) -> DvdPgcItem? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return isoAllPgcsCache[fileId]?[vtsNumber]?.first(where: { $0.pgcIndex == pgcIndex })
+    }
+
+    fileprivate static func mapCellsToIsoSegments(cells: [DvdCell], vtsSegments: [IsoVobSegment]) -> [IsoVobSegment] {
+        var merged: [IsoVobSegment] = []
+        for cell in cells where cell.vtsByteLength > 0 {
+            let cellStart = cell.vtsByteOffset
+            let cellEnd = cellStart + cell.vtsByteLength - 1
+            var cursor: Int64 = 0
+            for seg in vtsSegments {
+                let segStart = cursor
+                let segEnd = cursor + seg.byteLength - 1
+                cursor += seg.byteLength
+                if segEnd < cellStart { continue }
+                if segStart > cellEnd { break }
+                let localStart = max(cellStart, segStart) - segStart
+                let localEnd = min(cellEnd, segEnd) - segStart
+                let isoStart = seg.byteOffset + localStart
+                let isoLen = localEnd - localStart + 1
+                if let last = merged.last, last.byteOffset + last.byteLength == isoStart {
+                    merged[merged.count - 1] = IsoVobSegment(
+                        fileName: last.fileName,
+                        byteOffset: last.byteOffset,
+                        byteLength: last.byteLength + isoLen
+                    )
+                } else {
+                    merged.append(IsoVobSegment(fileName: seg.fileName, byteOffset: isoStart, byteLength: isoLen))
+                }
+            }
+        }
+        return merged
     }
 
     fileprivate func publishStatus(_ message: String) {
@@ -172,7 +281,9 @@ final class LocalStreamProxy: ObservableObject {
             blockCache.removeAll()
             cacheOrder.removeAll()
             cachedBytes = 0
-            isoTitleCache.removeAll()
+            isoStructureCache.removeAll()
+            isoCatalogCache.removeAll()
+            isoAllPgcsCache.removeAll()
             waiters = inFlightWaiters.values.flatMap { $0 }
             inFlightWaiters.removeAll()
         }
@@ -497,6 +608,7 @@ private struct ByteRange {
 private enum ProxyRoute {
     case stream(fileId: String, isIso: Bool)
     case virtualVob(fileId: String, vtsNumber: Int)
+    case virtualPgcVob(fileId: String, vtsNumber: Int, pgcIndex: Int)
 }
 
 private func parseRangeSpec(_ rawHeader: String?) -> ParsedRangeSpec {
@@ -660,6 +772,11 @@ private final class ProxyConnectionHandler: NSObject, URLSessionDataDelegate, UR
         let rangeSpec = parseRangeSpec(parsedRange)
 
         switch route {
+        case .virtualPgcVob(let fileId, let vtsNumber, let pgcIndex):
+            targetFileId = fileId
+            contentTypeOverride = "video/mpeg"
+            handleVirtualPgcVob(fileId: fileId, vtsNumber: vtsNumber, pgcIndex: pgcIndex, rangeSpec: rangeSpec)
+
         case .virtualVob(let fileId, let vtsNumber):
             targetFileId = fileId
             contentTypeOverride = "video/mpeg"
@@ -687,6 +804,27 @@ private final class ProxyConnectionHandler: NSObject, URLSessionDataDelegate, UR
 
     private func parseRoute(components: URLComponents) -> ProxyRoute? {
         let path = components.path
+        if path.hasPrefix("/iso/") {
+            // /iso/<fileId>/vts/<vtsNum>/pgc/<pgcIndex>.vob
+            let parts = path.dropFirst("/iso/".count).split(separator: "/", omittingEmptySubsequences: true)
+            guard parts.count == 5,
+                  parts[1].lowercased() == "vts",
+                  parts[3].lowercased() == "pgc",
+                  let vtsNumber = Int(parts[2]),
+                  vtsNumber > 0 else {
+                return nil
+            }
+            let fileId = String(parts[0]).removingPercentEncoding ?? String(parts[0])
+            let pgcPart = String(parts[4]).lowercased()
+            guard pgcPart.hasSuffix(".vob"),
+                  let pgcIndex = Int(pgcPart.dropLast(4)),
+                  pgcIndex >= 0,
+                  !fileId.isEmpty else {
+                return nil
+            }
+            return .virtualPgcVob(fileId: fileId, vtsNumber: vtsNumber, pgcIndex: pgcIndex)
+        }
+
         if path.hasPrefix("/vob/") {
             let parts = path.dropFirst("/vob/".count).split(separator: "/", omittingEmptySubsequences: true)
             guard parts.count == 2 else { return nil }
@@ -766,6 +904,33 @@ private final class ProxyConnectionHandler: NSObject, URLSessionDataDelegate, UR
         }
     }
 
+    private func handleVirtualPgcVob(fileId: String, vtsNumber: Int, pgcIndex: Int, rangeSpec: ParsedRangeSpec) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                guard let resolved = try await LocalStreamProxy.shared.resolvePgcStreamSegments(
+                    fileId: fileId,
+                    vtsNumber: vtsNumber,
+                    pgcIndex: pgcIndex
+                ) else {
+                    self.queue.async { self.sendSimpleError(status: 404, message: "PGC Not Found") }
+                    return
+                }
+                let label = "VTS \(String(format: "%02d", vtsNumber)) PGC \(pgcIndex)"
+                try await self.serveVirtualSegments(
+                    fileId: fileId,
+                    segments: resolved.segments,
+                    totalBytes: resolved.totalBytes,
+                    rangeSpec: rangeSpec,
+                    label: label
+                )
+            } catch {
+                LocalStreamProxy.shared.publishStatus("PGC VOB error: \(error.localizedDescription)")
+                self.queue.async { self.sendSimpleError(status: 502, message: "PGC VOB Error") }
+            }
+        }
+    }
+
     private func handleVirtualVob(fileId: String, vtsNumber: Int, rangeSpec: ParsedRangeSpec) {
         Task { [weak self] in
             guard let self else { return }
@@ -775,61 +940,78 @@ private final class ProxyConnectionHandler: NSObject, URLSessionDataDelegate, UR
                     self.queue.async { self.sendSimpleError(status: 404, message: "VOB Title Not Found") }
                     return
                 }
-                guard let byteRange = resolveByteRange(rangeSpec, totalSize: title.totalBytes) else {
-                    self.queue.async { self.sendRangeNotSatisfiable(totalSize: title.totalBytes) }
-                    return
-                }
-                let length = byteRange.end - byteRange.start + 1
-                let header = Self.makeBinaryHeader(
-                    statusCode: byteRange.isPartial ? 206 : 200,
-                    contentType: "video/mpeg",
-                    contentLength: length,
-                    contentRange: byteRange.isPartial ? "bytes \(byteRange.start)-\(byteRange.end)/\(title.totalBytes)" : nil
+                try await self.serveVirtualSegments(
+                    fileId: fileId,
+                    segments: title.segments,
+                    totalBytes: title.totalBytes,
+                    rangeSpec: rangeSpec,
+                    label: "DVD \(title.displayName)"
                 )
-
-                if self.requestMethod == "HEAD" {
-                    LocalStreamProxy.shared.publishStatus("VOB \(String(format: "%02d", vtsNumber)) HEAD (\(title.formattedSize))")
-                    self.queue.async { self.sendHeaderAndClose(header) }
-                    return
-                }
-
-                let slices = Self.mapSegments(title.segments, start: byteRange.start, end: byteRange.end)
-                guard !slices.isEmpty else {
-                    self.queue.async { self.sendSimpleError(status: 416, message: "Empty Range") }
-                    return
-                }
-
-                if length <= LocalStreamProxy.maxCacheServeRange {
-                    var payload = Data(header.utf8)
-                    for slice in slices {
-                        let chunk = try await LocalStreamProxy.shared.readIsoBytes(
-                            fileId: fileId,
-                            offset: slice.start,
-                            length: Int(slice.end - slice.start + 1)
-                        )
-                        payload.append(chunk)
-                    }
-                    self.queue.async { self.sendCompleteAndClose(payload) }
-                    return
-                }
-
-                let token = try await AuthManager.shared.validAccessToken()
-                self.queue.async {
-                    guard !self.isClosed else { return }
-                    LocalStreamProxy.shared.publishStatus("Streaming DVD \(title.displayName) (\(title.formattedSize))")
-                    self.streamingSlices = true
-                    self.pendingSlices = slices
-                    self.connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
-                        if error != nil {
-                            self?.teardown()
-                        }
-                    })
-                    self.launchNextSlice(accessToken: token)
-                }
             } catch {
                 LocalStreamProxy.shared.publishStatus("Virtual VOB error: \(error.localizedDescription)")
                 self.queue.async { self.sendSimpleError(status: 502, message: "VOB Error") }
             }
+        }
+    }
+
+    private func serveVirtualSegments(
+        fileId: String,
+        segments: [IsoVobSegment],
+        totalBytes: Int64,
+        rangeSpec: ParsedRangeSpec,
+        label: String
+    ) async throws {
+        guard let byteRange = resolveByteRange(rangeSpec, totalSize: totalBytes) else {
+            self.queue.async { self.sendRangeNotSatisfiable(totalSize: totalBytes) }
+            return
+        }
+        let length = byteRange.end - byteRange.start + 1
+        let header = Self.makeBinaryHeader(
+            statusCode: byteRange.isPartial ? 206 : 200,
+            contentType: "video/mpeg",
+            contentLength: length,
+            contentRange: byteRange.isPartial ? "bytes \(byteRange.start)-\(byteRange.end)/\(totalBytes)" : nil
+        )
+        let sizeText = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+
+        if self.requestMethod == "HEAD" {
+            LocalStreamProxy.shared.publishStatus("\(label) HEAD (\(sizeText))")
+            self.queue.async { self.sendHeaderAndClose(header) }
+            return
+        }
+
+        let slices = Self.mapSegments(segments, start: byteRange.start, end: byteRange.end)
+        guard !slices.isEmpty else {
+            self.queue.async { self.sendSimpleError(status: 416, message: "Empty Range") }
+            return
+        }
+
+        if length <= LocalStreamProxy.maxCacheServeRange {
+            var payload = Data(header.utf8)
+            for slice in slices {
+                let chunk = try await LocalStreamProxy.shared.readIsoBytes(
+                    fileId: fileId,
+                    offset: slice.start,
+                    length: Int(slice.end - slice.start + 1)
+                )
+                payload.append(chunk)
+            }
+            self.queue.async { self.sendCompleteAndClose(payload) }
+            return
+        }
+
+        let token = try await AuthManager.shared.validAccessToken()
+        self.queue.async {
+            guard !self.isClosed else { return }
+            LocalStreamProxy.shared.publishStatus("Streaming \(label) (\(sizeText))")
+            self.streamingSlices = true
+            self.pendingSlices = slices
+            self.connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self] error in
+                if error != nil {
+                    self?.teardown()
+                }
+            })
+            self.launchNextSlice(accessToken: token)
         }
     }
 
@@ -1130,21 +1312,27 @@ private enum IsoReaderError: LocalizedError {
     }
 }
 
+private struct IsoDiscStructure {
+    let titles: [IsoTitleSet]
+    let ifosByVts: [Int: [IsoVobSegment]]
+}
+
 private struct IsoDiscReader {
     private static let sectorSize: Int64 = 2048
     private static let vtsRegex = try! NSRegularExpression(pattern: #"^VTS_(\d{2})_([1-9]\d*)\.VOB$"#, options: [.caseInsensitive])
+    private static let ifoRegex = try! NSRegularExpression(pattern: #"^VTS_(\d{2})_0\.IFO$"#, options: [.caseInsensitive])
 
     let totalSize: Int64
     let readBytes: (_ offset: Int64, _ length: Int) async throws -> Data
 
-    func scanTitleSets() async throws -> [IsoTitleSet] {
-        if let udfTitles = try? await scanUDF(), !udfTitles.isEmpty {
-            return udfTitles
+    func scanStructure() async throws -> IsoDiscStructure {
+        if let udf = try? await scanUDF(), !udf.titles.isEmpty {
+            return udf
         }
-        if let isoTitles = try? await scanISO9660(), !isoTitles.isEmpty {
-            return isoTitles
+        if let iso = try? await scanISO9660(), !iso.titles.isEmpty {
+            return iso
         }
-        return []
+        return IsoDiscStructure(titles: [], ifosByVts: [:])
     }
 
     // MARK: - UDF 1.02 Reader (AVDP at sector 256 / offset 524288)
@@ -1162,7 +1350,8 @@ private struct IsoDiscReader {
         let extents: [(offset: Int64, length: Int64)]
     }
 
-    private func scanUDF() async throws -> [IsoTitleSet] {
+    private func scanUDF() async throws -> IsoDiscStructure {
+        let empty = IsoDiscStructure(titles: [], ifosByVts: [:])
         let avdpCandidates: [Int64] = [
             256 * Self.sectorSize,
             max(totalSize - Self.sectorSize, 0),
@@ -1182,7 +1371,7 @@ private struct IsoDiscReader {
                 break
             }
         }
-        guard let vdsStart = mvdsLoc else { return [] }
+        guard let vdsStart = mvdsLoc else { return empty }
 
         let sectorCount = min(max(Int((Int64(mvdsLen) + Self.sectorSize - 1) / Self.sectorSize), 1), 64)
         var partitions: [UInt16: Int64] = [:]
@@ -1231,36 +1420,43 @@ private struct IsoDiscReader {
             return startSector * Self.sectorSize
         }
 
-        guard let fsdAd, let fsdPartBase = partitionByteStart(for: fsdAd.partRef) else { return [] }
+        guard let fsdAd, let fsdPartBase = partitionByteStart(for: fsdAd.partRef) else { return empty }
         let fsdOff = fsdPartBase + Int64(fsdAd.block) * blockSize
-        guard fsdOff + 416 <= totalSize else { return [] }
+        guard fsdOff + 416 <= totalSize else { return empty }
         let fsd = try await readBytes(fsdOff, Int(blockSize))
-        guard fsd.count >= 416, readU16LE(fsd, 0) == 256 else { return [] }
+        guard fsd.count >= 416, readU16LE(fsd, 0) == 256 else { return empty }
         let rootIcb = readLongAd(fsd, 400)
 
         guard let rootFe = try await readUdfEntry(icb: rootIcb, blockSize: blockSize, partBase: partitionByteStart) else {
-            return []
+            return empty
         }
         let rootEntries = try await readUdfDirectory(dirEntry: rootFe)
         guard let videoTs = rootEntries.first(where: { $0.isDir && $0.name.uppercased() == "VIDEO_TS" }) else {
-            return []
+            return empty
         }
         guard let videoTsFe = try await readUdfEntry(icb: videoTs.icb, blockSize: blockSize, partBase: partitionByteStart) else {
-            return []
+            return empty
         }
         let vtsEntries = try await readUdfDirectory(dirEntry: videoTsFe)
 
         var collected: [Int: [(part: Int, segments: [IsoVobSegment])]] = [:]
+        var ifos: [Int: [IsoVobSegment]] = [:]
         for entry in vtsEntries where !entry.isDir {
-            guard let parsed = matchVtsVob(name: entry.name) else { continue }
+            let vobMatch = matchVtsVob(name: entry.name)
+            let ifoVts = matchVtsIfo(name: entry.name)
+            guard vobMatch != nil || ifoVts != nil else { continue }
             guard let fileFe = try await readUdfEntry(icb: entry.icb, blockSize: blockSize, partBase: partitionByteStart) else {
                 continue
             }
             let segs = fileFe.extents.map { IsoVobSegment(fileName: entry.name.uppercased(), byteOffset: $0.offset, byteLength: $0.length) }
             guard !segs.isEmpty else { continue }
-            collected[parsed.vts, default: []].append((parsed.part, segs))
+            if let vobMatch {
+                collected[vobMatch.vts, default: []].append((vobMatch.part, segs))
+            } else if let ifoVts {
+                ifos[ifoVts] = segs
+            }
         }
-        return buildTitleSets(from: collected)
+        return IsoDiscStructure(titles: buildTitleSets(from: collected), ifosByVts: ifos)
     }
 
     private func readUdfEntry(
@@ -1435,9 +1631,10 @@ private struct IsoDiscReader {
 
     // MARK: - ISO 9660 Fallback Reader (PVD at sector 16 / offset 32768)
 
-    private func scanISO9660() async throws -> [IsoTitleSet] {
+    private func scanISO9660() async throws -> IsoDiscStructure {
+        let empty = IsoDiscStructure(titles: [], ifosByVts: [:])
         let pvdOff = 16 * Self.sectorSize
-        guard pvdOff + Self.sectorSize <= totalSize else { return [] }
+        guard pvdOff + Self.sectorSize <= totalSize else { return empty }
         let pvd = try await readBytes(pvdOff, Int(Self.sectorSize))
         guard pvd.count >= 190,
               readU8(pvd, 0) == 1,
@@ -1446,16 +1643,16 @@ private struct IsoDiscReader {
               readU8(pvd, 3) == 0x30, // '0'
               readU8(pvd, 4) == 0x30, // '0'
               readU8(pvd, 5) == 0x31  // '1'
-        else { return [] }
+        else { return empty }
 
         let blockSize = max(Int64(readU16LE(pvd, 128)), Self.sectorSize)
         let rootLba = Int64(readU32LE(pvd, 156 + 2))
         let rootLen = Int64(readU32LE(pvd, 156 + 10))
-        guard rootLen > 0, rootLen <= 4 * 1024 * 1024 else { return [] }
+        guard rootLen > 0, rootLen <= 4 * 1024 * 1024 else { return empty }
 
         let rootEntries = try await readIsoDirectory(lba: rootLba, length: rootLen, blockSize: blockSize)
         guard let videoTs = rootEntries.first(where: { $0.isDir && $0.name.uppercased() == "VIDEO_TS" }) else {
-            return []
+            return empty
         }
 
         let vtsEntries = try await readIsoDirectory(lba: videoTs.lba, length: videoTs.length, blockSize: blockSize)
@@ -1472,11 +1669,15 @@ private struct IsoDiscReader {
         }
 
         var collected: [Int: [(part: Int, segments: [IsoVobSegment])]] = [:]
+        var ifos: [Int: [IsoVobSegment]] = [:]
         for (upperName, segs) in byFileName {
-            guard let parsed = matchVtsVob(name: upperName) else { continue }
-            collected[parsed.vts, default: []].append((parsed.part, segs))
+            if let parsed = matchVtsVob(name: upperName) {
+                collected[parsed.vts, default: []].append((parsed.part, segs))
+            } else if let ifoVts = matchVtsIfo(name: upperName) {
+                ifos[ifoVts] = segs
+            }
         }
-        return buildTitleSets(from: collected)
+        return IsoDiscStructure(titles: buildTitleSets(from: collected), ifosByVts: ifos)
     }
 
     private func readIsoDirectory(lba: Int64, length: Int64, blockSize: Int64) async throws -> [(name: String, lba: Int64, length: Int64, isDir: Bool)] {
@@ -1525,6 +1726,15 @@ private struct IsoDiscReader {
             return nil
         }
         return (vts, part)
+    }
+
+    private func matchVtsIfo(name: String) -> Int? {
+        let ns = name as NSString
+        guard let match = Self.ifoRegex.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges >= 2 else {
+            return nil
+        }
+        return Int(ns.substring(with: match.range(at: 1)))
     }
 
     private func buildTitleSets(from grouped: [Int: [(part: Int, segments: [IsoVobSegment])]]) -> [IsoTitleSet] {

@@ -337,6 +337,7 @@ fun TvMainScreen(libraryViewModel: LibraryViewModel = viewModel()) {
     var bypassSignIn by remember { mutableStateOf(false) }
     var activeWebLink by remember { mutableStateOf<SavedLink?>(null) }
     var activePlayback by remember { mutableStateOf<ActiveTvPlayback?>(null) }
+    var activeDvdDisc by remember { mutableStateOf<MediaItem?>(null) }
     var selectedShowId by remember { mutableStateOf<String?>(null) }
 
     var showAddEditDialog by remember { mutableStateOf(false) }
@@ -372,6 +373,15 @@ fun TvMainScreen(libraryViewModel: LibraryViewModel = viewModel()) {
                     episodes = playback.episodes,
                     initialEpisode = playback.initialEpisode,
                     onClose = { activePlayback = null }
+                )
+            }
+
+            activeDvdDisc != null -> {
+                val discItem = activeDvdDisc!!
+                DvdDiscHomeScreen(
+                    item = discItem,
+                    onClose = { activeDvdDisc = null },
+                    onLaunchPlayback = { playback -> activePlayback = playback }
                 )
             }
 
@@ -419,7 +429,11 @@ fun TvMainScreen(libraryViewModel: LibraryViewModel = viewModel()) {
                         progressMap = progressMap,
                         onBack = { selectedShowId = null },
                         onPlay = { item ->
-                            activePlayback = libraryViewModel.makePlayback(item, selectedGroup.items)
+                            if (item.isIso) {
+                                activeDvdDisc = item
+                            } else {
+                                activePlayback = libraryViewModel.makePlayback(item, selectedGroup.items)
+                            }
                         },
                         onOpenCoverFinder = {
                             coverFinderTarget = CoverFinderTarget(selectedGroup.rawTitle, selectedGroup.title)
@@ -442,7 +456,11 @@ fun TvMainScreen(libraryViewModel: LibraryViewModel = viewModel()) {
                         onOpenLink = { link -> activeWebLink = link },
                         onLongPressLink = { link -> actionMenuLink = link },
                         onPlayItem = { item, queue ->
-                            activePlayback = libraryViewModel.makePlayback(item, queue)
+                            if (item.isIso) {
+                                activeDvdDisc = item
+                            } else {
+                                activePlayback = libraryViewModel.makePlayback(item, queue)
+                            }
                         },
                         onRemoveContinueWatching = { item ->
                             playbackStore.clearProgress(item.file.effectiveId)

@@ -359,6 +359,30 @@ final class TMDBService {
         )
     }
 
+    func seasonEpisodes(forShowTitle showTitle: String, season: Int) async -> [Int: TMDBMetadata] {
+        let showKey = normalizedShowKey(showTitle)
+        guard !showKey.isEmpty, season > 0 else { return [:] }
+        guard let show = await resolveShow(query: showTitle, showKey: showKey, isMovie: false, year: nil) else {
+            return [:]
+        }
+        var out: [Int: TMDBMetadata] = [:]
+        let prefix = "S\(season)E"
+        for (key, ep) in show.episodes where key.hasPrefix(prefix) {
+            if let epNum = Int(key.dropFirst(prefix.count)) {
+                out[epNum] = TMDBMetadata(
+                    title: show.name,
+                    episodeTitle: ep.name.isEmpty ? String(format: "S%02dE%02d", season, epNum) : ep.name,
+                    overview: ep.summary,
+                    posterURL: show.posterURL,
+                    stillURL: ep.stillURL ?? show.posterURL,
+                    season: season,
+                    episode: epNum
+                )
+            }
+        }
+        return out
+    }
+
     func searchShowCandidates(query: String) async -> [CoverSearchResult] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }

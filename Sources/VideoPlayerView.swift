@@ -13,6 +13,11 @@ struct PlayerEpisode: Identifiable, Hashable {
     let stillURL: URL?
     let prefersVLC: Bool
     var isIso: Bool = false
+    var customStreamURL: URL? = nil
+    var knownDuration: TimeInterval? = nil
+    var dvdChapters: [DvdChapter] = []
+    var dvdAudioStreams: [DvdAudioStream] = []
+    var isPgcVirtualStream: Bool = false
 }
 
 struct PlaybackProgress: Codable, Hashable {
@@ -125,13 +130,18 @@ struct VideoPlayerView: View {
     let initialEpisode: PlayerEpisode
     let engine: PlaybackEngine
     var persistProgress: Bool = true
+    var clearProxyOnClose: Bool = true
 
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         switch engine {
         case .vlc:
-            VLCPlayerContainerView(episodes: episodes, initialEpisode: initialEpisode) {
+            VLCPlayerContainerView(
+                episodes: episodes,
+                initialEpisode: initialEpisode,
+                clearProxyOnClose: clearProxyOnClose
+            ) {
                 dismiss()
             }
         case .avPlayer(let asset):
@@ -242,6 +252,12 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     private var isoScanTask: Task<Void, Never>?
     private var lastSavedAt: Date = .distantPast
     private var seekIgnoreUntil: Date = .distantPast
+    private var vlcLengthMs: Int32 = 0
+    private let clearProxyOnClose: Bool
+
+    var isNativeMenuIso: Bool {
+        currentEpisode.isIso && !currentEpisode.isPgcVirtualStream
+    }
 
     var currentEpisodeIndex: Int? {
         episodes.firstIndex(where: { $0.id == currentEpisode.id })
@@ -265,9 +281,11 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         currentSubtitleTrackIndex != -1
     }
 
-    init(episodes: [PlayerEpisode], initialEpisode: PlayerEpisode) {
+    init(episodes: [PlayerEpisode], initialEpisode: PlayerEpisode, clearProxyOnClose: Bool = true) {
         self.episodes = episodes.isEmpty ? [initialEpisode] : episodes
         self.currentEpisode = initialEpisode
+        self.clearProxyOnClose = clearProxyOnClose
+        self.duration = initialEpisode.knownDuration ?? 0
         super.init()
         player.drawable = videoSurfaceView
         player.delegate = self
@@ -277,6 +295,8 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         guard !didStartPlayback else { return }
         didStartPlayback = true
         didStop = false
+        vlcLengthMs = 0
+        duration = currentEpisode.knownDuration ?? 0
 
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -296,17 +316,23 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
 
         vlcStateString = "Starting proxy :8765…"
         let port = await LocalStreamProxy.shared.ensureReady()
-        guard let proxyURL = LocalStreamProxy.shared.streamURL(
-            for: currentEpisode.id,
-            isIso: currentEpisode.isIso,
-            port: port
-        ) else {
+        let proxyURL: URL?
+        if let customURL = currentEpisode.customStreamURL {
+            proxyURL = customURL
+        } else {
+            proxyURL = LocalStreamProxy.shared.streamURL(
+                for: currentEpisode.id,
+                isIso: currentEpisode.isIso,
+                port: port
+            )
+        }
+        guard let proxyURL else {
             isLoading = false
             errorMessage = "Could not construct stream URL."
             return
         }
 
-        if currentEpisode.isIso {
+        if isNativeMenuIso {
             let fileId = currentEpisode.id
             isoScanTask?.cancel()
             isScanningIso = true
@@ -326,7 +352,7 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         player.drawable = videoSurfaceView
         player.delegate = self
         player.media = media
-        vlcStateString = currentEpisode.isIso ? "Opening DVD ISO…" : "Opening stream…"
+        vlcStateString = isNativeMenuIso ? "Opening DVD ISO…" : "Opening stream…"
         player.play()
     }
 
@@ -481,7 +507,11 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         saveProgress(force: true)
         isoScanTask?.cancel()
         isoScanTask = nil
-        LocalStreamProxy.shared.clearCache()
+        let sameDisc = currentEpisode.isPgcVirtualStream && episode.isPgcVirtualStream &&
+            currentEpisode.id.components(separatedBy: "#").first == episode.id.components(separatedBy: "#").first
+        if !sameDisc {
+            LocalStreamProxy.shared.clearCache()
+        }
         player.delegate = nil
         player.stop()
 
@@ -502,7 +532,8 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         isLoading = true
         isPlaying = false
         currentTime = 0
-        duration = 0
+        vlcLengthMs = 0
+        duration = episode.knownDuration ?? 0
         audioTracks = []
         subtitleTracks = []
         currentAudioTrackIndex = -1
@@ -526,7 +557,18 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     }
 
     func skip(seconds: Double) {
-        seek(to: currentTime + seconds)
+        let upper = duration > 0 ? duration : max(currentTime + seconds, currentTime)
+        let target = min(max(currentTime + seconds, 0), upper)
+        seekIgnoreUntil = Date().addingTimeInterval(1.5)
+        currentTime = target
+
+        // Use relative jump API on MobileVLCKit; never combine player.position and player.time.
+        let delta = Int32(max(abs(seconds).rounded(), 1))
+        if seconds < 0 {
+            player.jumpBackward(delta)
+        } else {
+            player.jumpForward(delta)
+        }
     }
 
     func seek(to targetSeconds: TimeInterval) {
@@ -534,14 +576,16 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         let upperBound = duration > 0 ? duration : max(targetSeconds, currentTime)
         let target = min(max(targetSeconds, 0), upperBound)
 
-        seekIgnoreUntil = Date().addingTimeInterval(1.2)
+        seekIgnoreUntil = Date().addingTimeInterval(1.5)
         currentTime = target
 
-        let targetMs = Int32(min(target * 1000.0, Double(Int32.max - 1)))
-        if duration > 0 {
-            player.position = Float(target / duration)
+        // Never set BOTH player.position and player.time simultaneously on MPEG-2 VOB streams.
+        if vlcLengthMs > 0 {
+            let targetMs = Int32(min(target * 1000.0, Double(Int32.max - 1)))
+            player.time = VLCTime(int: targetMs)
+        } else if duration > 0 {
+            player.position = Float(min(max(target / duration, 0), 1))
         }
-        player.time = VLCTime(int: targetMs)
     }
 
     func selectAudioTrack(_ index: Int32) {
@@ -564,14 +608,26 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     func refreshTracks() {
         let aNames = player.audioTrackNames.compactMap { $0 as? String }
         let aIndexes = player.audioTrackIndexes.compactMap { ($0 as? NSNumber)?.int32Value }
-        audioTracks = zip(aIndexes, aNames).map { VLCTrackOption(id: $0.0, name: $0.1) }
+        let dvdStreams = currentEpisode.dvdAudioStreams
+        var streamOrd = 0
+        audioTracks = zip(aIndexes, aNames).map { id, rawName in
+            if id != -1 && streamOrd < dvdStreams.count {
+                let ifoLabel = dvdStreams[streamOrd].displayLabel
+                streamOrd += 1
+                let combined = rawName.isEmpty || rawName.lowercased().hasPrefix("track ")
+                    ? ifoLabel
+                    : "\(ifoLabel) • \(rawName)"
+                return VLCTrackOption(id: id, name: combined)
+            }
+            return VLCTrackOption(id: id, name: rawName)
+        }
         currentAudioTrackIndex = player.currentAudioTrackIndex
 
         let sNames = player.videoSubTitlesNames.compactMap { $0 as? String }
         let sIndexes = player.videoSubTitlesIndexes.compactMap { ($0 as? NSNumber)?.int32Value }
         subtitleTracks = zip(sIndexes, sNames).map { VLCTrackOption(id: $0.0, name: $0.1) }
 
-        let keepMenuSpu = currentEpisode.isIso && selectedIsoTitleVts == nil
+        let keepMenuSpu = isNativeMenuIso && selectedIsoTitleVts == nil
         if !userToggledSubtitles && !keepMenuSpu {
             if player.currentVideoSubTitleIndex != -1 {
                 player.currentVideoSubTitleIndex = -1
@@ -592,11 +648,13 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         player.delegate = nil
         player.stop()
         player.drawable = nil
-        LocalStreamProxy.shared.clearCache()
+        if clearProxyOnClose {
+            LocalStreamProxy.shared.clearCache()
+        }
     }
 
     private func applyInitialSubtitleOffIfNeeded() {
-        let keepMenuSpu = currentEpisode.isIso && selectedIsoTitleVts == nil
+        let keepMenuSpu = isNativeMenuIso && selectedIsoTitleVts == nil
         guard !didApplyInitialSubtitleSetting, !userToggledSubtitles, !keepMenuSpu else { return }
         didApplyInitialSubtitleSetting = true
         player.currentVideoSubTitleIndex = -1
@@ -609,14 +667,22 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
             currentTime = Double(timeMs) / 1000.0
         }
 
-        let lengthMs = player.media?.length.intValue ?? 0
-        if lengthMs > 0 {
-            duration = Double(lengthMs) / 1000.0
+        let lengthMs = max(player.media?.length.intValue ?? 0, 0)
+        vlcLengthMs = lengthMs
+        let vlcSec = Double(lengthMs) / 1000.0
+        if let known = currentEpisode.knownDuration, known > 0 {
+            if lengthMs <= 0 || (currentEpisode.isPgcVirtualStream && abs(vlcSec - known) > known * 0.12) {
+                duration = known
+            } else {
+                duration = vlcSec
+            }
+        } else if lengthMs > 0 {
+            duration = vlcSec
         }
     }
 
     private func attemptResumeIfNeeded() {
-        guard !didAttemptResume, !currentEpisode.isIso, duration > 0 else { return }
+        guard !didAttemptResume, !isNativeMenuIso, duration > 0 else { return }
         didAttemptResume = true
         if let saved = PlaybackStore.shared.progress(for: currentEpisode.id),
            saved.position > 1,
@@ -669,7 +735,7 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
                     SyncManager.shared.scheduleSyncAfterChange()
                 }
             } else if state == .error {
-                if self.currentEpisode.isIso && !self.didTriggerIsoVobFallback && self.selectedIsoTitleVts == nil {
+                if self.isNativeMenuIso && !self.didTriggerIsoVobFallback && self.selectedIsoTitleVts == nil {
                     if self.isScanningIso {
                         self.pendingDirectIsoError = true
                         self.vlcStateString = "Scanning DVD VIDEO_TS titles…"
@@ -703,7 +769,7 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
             if self.audioTracks.isEmpty || self.subtitleTracks.isEmpty {
                 self.refreshTracks()
             }
-            if self.currentEpisode.isIso && self.vlcTitles.isEmpty {
+            if self.isNativeMenuIso && self.vlcTitles.isEmpty {
                 self.refreshVlcDiscInfo()
             }
             self.attemptResumeIfNeeded()
@@ -739,9 +805,13 @@ private struct VLCPlayerContainerView: View {
     @State private var doubleTapFeedback: String?
     @State private var hideTask: Task<Void, Never>?
 
-    init(episodes: [PlayerEpisode], initialEpisode: PlayerEpisode, onClose: @escaping () -> Void) {
+    init(episodes: [PlayerEpisode], initialEpisode: PlayerEpisode, clearProxyOnClose: Bool = true, onClose: @escaping () -> Void) {
         self.onClose = onClose
-        _viewModel = StateObject(wrappedValue: VLCPlayerViewModel(episodes: episodes, initialEpisode: initialEpisode))
+        _viewModel = StateObject(wrappedValue: VLCPlayerViewModel(
+            episodes: episodes,
+            initialEpisode: initialEpisode,
+            clearProxyOnClose: clearProxyOnClose
+        ))
     }
 
     var body: some View {
@@ -828,7 +898,7 @@ private struct VLCPlayerContainerView: View {
                     .transition(.opacity)
             }
 
-            if viewModel.currentEpisode.isIso && showDvdRemote {
+            if viewModel.isNativeMenuIso && showDvdRemote {
                 dvdRemoteOverlay
                     .transition(.scale.combined(with: .opacity))
             }
@@ -928,7 +998,7 @@ private struct VLCPlayerContainerView: View {
 
                 Spacer()
 
-                if viewModel.currentEpisode.isIso {
+                if viewModel.isNativeMenuIso {
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             showDvdRemote.toggle()
@@ -958,20 +1028,20 @@ private struct VLCPlayerContainerView: View {
                     .accessibilityLabel("Disc Titles")
                 }
 
-                if viewModel.episodes.count > 1 {
+                if viewModel.episodes.count > 1 || viewModel.currentEpisode.dvdChapters.count > 1 {
                     Button {
                         withAnimation(.easeInOut(duration: 0.22)) {
                             showEpisodeDrawer.toggle()
                         }
                     } label: {
-                        Image(systemName: "list.and.film")
+                        Image(systemName: viewModel.currentEpisode.isPgcVirtualStream ? "opticaldisc" : "list.and.film")
                             .font(.subheadline)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.white)
                             .padding(10)
-                            .background(showEpisodeDrawer ? Color.blue : .black.opacity(0.55))
+                            .background(showEpisodeDrawer ? Color.blue : Color.black.opacity(0.55))
                             .clipShape(Circle())
                     }
-                    .accessibilityLabel("Episodes")
+                    .accessibilityLabel(viewModel.currentEpisode.isPgcVirtualStream ? "Disc Episodes" : "Episodes")
                 }
 
                 if !viewModel.audioTracks.isEmpty {
@@ -1474,9 +1544,9 @@ private struct VLCPlayerContainerView: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text("Episodes")
+                    Text(viewModel.currentEpisode.isPgcVirtualStream ? "Disc / Episodes" : "Episodes")
                         .font(.headline)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.white)
                     Spacer()
                     Button {
                         withAnimation(.easeInOut(duration: 0.2)) {
@@ -1485,7 +1555,7 @@ private struct VLCPlayerContainerView: View {
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.title3)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.gray)
                     }
                 }
                 .padding(16)
@@ -1494,7 +1564,42 @@ private struct VLCPlayerContainerView: View {
 
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 8) {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            if viewModel.currentEpisode.dvdChapters.count > 1 {
+                                Text("Chapters")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(Color.orange)
+                                    .padding(.horizontal, 4)
+
+                                ForEach(viewModel.currentEpisode.dvdChapters) { chap in
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            showEpisodeDrawer = false
+                                        }
+                                        viewModel.seek(to: chap.startSeconds)
+                                    } label: {
+                                        HStack {
+                                            Text(chap.displayName)
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(Color.white)
+                                            Spacer()
+                                            Text(formatTimestamp(chap.startSeconds))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(Color.gray)
+                                        }
+                                        .padding(10)
+                                        .background(Color.white.opacity(0.06))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+                                }
+
+                                Text("On This Disc")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(Color.blue)
+                                    .padding(.horizontal, 4)
+                                    .padding(.top, 8)
+                            }
+
                             ForEach(viewModel.episodes) { ep in
                                 let isCurrent = ep.id == viewModel.currentEpisode.id
                                 Button {

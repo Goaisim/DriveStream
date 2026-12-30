@@ -423,6 +423,7 @@ private struct LibraryHomeView: View {
     @State private var showSettings = false
     @State private var showSoulseekHub = false
     @State private var activePlayback: ActivePlayback?
+    @State private var activeDvdDisc: MediaItem?
     @State private var coverFinderTarget: CoverFinderTarget?
     @State private var linkEditorMode: LinkEditorMode?
     @State private var pendingWebLinkToOpen: SavedLink?
@@ -580,6 +581,11 @@ private struct LibraryHomeView: View {
                     initialEpisode: playback.initialEpisode,
                     engine: playback.engine
                 )
+            }
+            .fullScreenCover(item: $activeDvdDisc) { discItem in
+                DvdDiscHomeView(item: discItem) {
+                    activeDvdDisc = nil
+                }
             }
         }
     }
@@ -826,6 +832,10 @@ private struct LibraryHomeView: View {
     }
 
     private func play(_ item: MediaItem, in orderedItems: [MediaItem]? = nil) {
+        if item.isIso {
+            activeDvdDisc = item
+            return
+        }
         Task {
             activePlayback = await viewModel.makePlayback(
                 for: item,

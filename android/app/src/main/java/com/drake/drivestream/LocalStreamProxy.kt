@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -49,6 +50,32 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
     private val blockCache = LinkedHashMap<String, ByteArray>(64, 0.75f, true)
     private val inFlightBlocks = HashSet<String>()
     private val fileSizes = HashMap<String, Long>()
+    private val isoStructureCache = HashMap<String, IsoDiscStructure>()
+    private val isoCatalogCache = HashMap<String, DvdDiscCatalog>()
+    private val isoAllPgcsCache = HashMap<String, Map<Int, List<DvdPgcItem>>>()
+
+    data class IsoVobSegment(
+        val fileName: String,
+        val byteOffset: Long,
+        val byteLength: Long
+    )
+
+    data class IsoTitleSet(
+        val vtsNumber: Int,
+        val segments: List<IsoVobSegment>,
+        val totalBytes: Long
+    )
+
+    data class IsoDiscStructure(
+        val titles: List<IsoTitleSet>,
+        val ifosByVts: Map<Int, List<IsoVobSegment>>
+    )
+
+    private data class PgcRoute(
+        val fileId: String,
+        val vtsNumber: Int,
+        val pgcIndex: Int
+    )
 
     data class HlsHeaderSession(
         val referer: String,
@@ -122,13 +149,100 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         return "http://127.0.0.1:$PORT/stream/$encoded$suffix"
     }
 
+    fun virtualPgcUrl(fileId: String, vtsNumber: Int, pgcIndex: Int): String {
+        ensureStarted()
+        return "http://127.0.0.1:$PORT/iso/${Uri.encode(fileId)}/vts/$vtsNumber/pgc/$pgcIndex.vob"
+    }
+
     fun clearCache() {
         synchronized(cacheLock) {
             blockCache.clear()
             cachedBytes = 0L
             activeCacheFileId = null
+            isoStructureCache.clear()
+            isoCatalogCache.clear()
+            isoAllPgcsCache.clear()
             cacheLock.notifyAll()
         }
+    }
+
+    suspend fun scanDiscCatalog(fileId: String): DvdDiscCatalog = withContext(Dispatchers.IO) {
+        scanDiscCatalogBlocking(fileId)
+    }
+
+    private fun scanDiscCatalogBlocking(fileId: String): DvdDiscCatalog {
+        synchronized(cacheLock) {
+            isoCatalogCache[fileId]?.let { return it }
+        }
+        val structure = scanIsoStructureBlocking(fileId)
+        _lastProxyStatus.value = "Parsing DVD .IFO episode tables…"
+
+        val pgcsByVts = HashMap<Int, List<DvdPgcItem>>()
+        for (title in structure.titles) {
+            val vtsNum = title.vtsNumber
+            val ifoSegs = structure.ifosByVts[vtsNum].orEmpty()
+            if (ifoSegs.isEmpty()) continue
+            val ifoSize = ifoSegs.sumOf { it.byteLength }
+            if (ifoSize < 0x204 || ifoSize > 4L * 1024L * 1024L) continue
+            val baos = ByteArrayOutputStream(ifoSize.toInt())
+            for (seg in ifoSegs) {
+                val chunk = readIsoBytes(fileId, seg.byteOffset, seg.byteLength.toInt()) ?: continue
+                baos.write(chunk)
+            }
+            val parsed = DvdIfoParser.parseVtsIfo(vtsNum, baos.toByteArray(), title.totalBytes)
+            if (parsed.isNotEmpty()) {
+                pgcsByVts[vtsNum] = parsed
+            }
+        }
+
+        val catalog = DvdIfoParser.buildDiscCatalog(fileId, pgcsByVts)
+        synchronized(cacheLock) {
+            if (activeCacheFileId == fileId || activeCacheFileId == null) {
+                isoCatalogCache[fileId] = catalog
+                isoAllPgcsCache[fileId] = pgcsByVts
+            }
+        }
+        _lastProxyStatus.value = "Disc ready: ${catalog.episodes.size} ep, ${catalog.extras.size} extras"
+        return catalog
+    }
+
+    private fun scanIsoStructureBlocking(fileId: String): IsoDiscStructure {
+        synchronized(cacheLock) {
+            isoStructureCache[fileId]?.let { return it }
+        }
+        ensureCacheForFile(fileId)
+        _lastProxyStatus.value = "Scanning DVD VIDEO_TS structure…"
+        val totalSize = ensureTotalSize(fileId) ?: return IsoDiscStructure(emptyList(), emptyMap())
+        val reader = KotlinIsoDiscReader(totalSize) { offset, length ->
+            readIsoBytes(fileId, offset, length) ?: ByteArray(0)
+        }
+        val structure = reader.scanStructure()
+        synchronized(cacheLock) {
+            if (activeCacheFileId == fileId || activeCacheFileId == null) {
+                isoStructureCache[fileId] = structure
+            }
+        }
+        return structure
+    }
+
+    private fun readIsoBytes(fileId: String, offset: Long, length: Int): ByteArray? {
+        if (offset < 0L || length <= 0) return ByteArray(0)
+        val totalSize = ensureTotalSize(fileId) ?: return null
+        if (offset >= totalSize) return ByteArray(0)
+        val clampedLen = minOf(length.toLong(), totalSize - offset).toInt()
+        val out = ByteArrayOutputStream(clampedLen)
+        var pos = offset
+        val endExclusive = offset + clampedLen.toLong()
+        while (pos < endExclusive) {
+            val blockIndex = pos / BLOCK_SIZE
+            val offInBlock = (pos % BLOCK_SIZE).toInt()
+            val block = getOrFetchBlock(fileId, blockIndex) ?: break
+            if (offInBlock >= block.size) break
+            val take = minOf(block.size - offInBlock, (endExclusive - pos).toInt())
+            out.write(block, offInBlock, take)
+            pos += take.toLong()
+        }
+        return out.toByteArray()
     }
 
     fun registerHlsSession(
@@ -166,6 +280,9 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
             if (activeCacheFileId != null && activeCacheFileId != fileId) {
                 blockCache.clear()
                 cachedBytes = 0L
+                isoStructureCache.clear()
+                isoCatalogCache.clear()
+                isoAllPgcsCache.clear()
             }
             activeCacheFileId = fileId
         }
@@ -360,6 +477,11 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
 
                 if (rawTarget.startsWith("/hls")) {
                     handleHlsProxy(socket, method, rawTarget, headers)
+                    return
+                }
+
+                extractPgcRoute(rawTarget)?.let { pgcRoute ->
+                    handleIsoPgcVob(socket, method, pgcRoute, headers["range"])
                     return
                 }
 
@@ -805,6 +927,175 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         return null
     }
 
+    private fun handleIsoPgcVob(
+        socket: Socket,
+        method: String,
+        route: PgcRoute,
+        rawRangeHeader: String?
+    ) {
+        val structure = scanIsoStructureBlocking(route.fileId)
+        scanDiscCatalogBlocking(route.fileId)
+        val title = structure.titles.firstOrNull { it.vtsNumber == route.vtsNumber }
+        val pgc = synchronized(cacheLock) {
+            isoAllPgcsCache[route.fileId]?.get(route.vtsNumber)?.firstOrNull { it.pgcIndex == route.pgcIndex }
+        }
+        if (title == null || pgc == null) {
+            writeSimpleResponse(socket.getOutputStream(), 404, "PGC Not Found")
+            return
+        }
+
+        val pgcSegments = mapCellsToIsoSegments(pgc.cells, title.segments)
+        val totalBytes = pgcSegments.sumOf { it.byteLength }
+        if (totalBytes <= 0L) {
+            writeSimpleResponse(socket.getOutputStream(), 404, "Empty PGC")
+            return
+        }
+
+        val rangeSpec = parseRangeSpec(rawRangeHeader)
+        val byteRange = resolveByteRange(rangeSpec, totalBytes)
+        if (byteRange == null) {
+            writeRangeNotSatisfiable(socket.getOutputStream(), totalBytes)
+            return
+        }
+
+        val rangeLen = byteRange.end - byteRange.start + 1L
+        val out = socket.getOutputStream()
+        writeBinaryHeaders(
+            out = out,
+            statusCode = if (byteRange.isPartial) 206 else 200,
+            contentType = "video/mpeg",
+            contentLength = rangeLen,
+            contentRange = if (byteRange.isPartial) "bytes ${byteRange.start}-${byteRange.end}/$totalBytes" else null
+        )
+
+        if (method == "HEAD") {
+            _lastProxyStatus.value = "VTS ${route.vtsNumber} PGC ${route.pgcIndex} HEAD (${formatBytes(totalBytes)})"
+            return
+        }
+
+        val slices = mapRangeAcrossSegments(pgcSegments, byteRange.start, byteRange.end)
+        if (slices.isEmpty()) return
+
+        socket.soTimeout = 0
+        if (rangeLen <= MAX_CACHE_SERVE_RANGE) {
+            for ((isoStart, isoEnd) in slices) {
+                var pos = isoStart
+                while (pos <= isoEnd) {
+                    val blockIdx = pos / BLOCK_SIZE
+                    val offInBlock = (pos % BLOCK_SIZE).toInt()
+                    val block = getOrFetchBlock(route.fileId, blockIdx) ?: return
+                    if (offInBlock >= block.size) return
+                    val copyLen = minOf(block.size - offInBlock, (isoEnd - pos + 1L).toInt())
+                    out.write(block, offInBlock, copyLen)
+                    pos += copyLen.toLong()
+                }
+            }
+            out.flush()
+            return
+        }
+
+        _lastProxyStatus.value = "Streaming VTS ${route.vtsNumber} PGC ${route.pgcIndex} (${formatBytes(totalBytes)})"
+        val driveUrl =
+            "https://www.googleapis.com/drive/v3/files/${Uri.encode(route.fileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true"
+        val buffer = ByteArray(64 * 1024)
+        for ((isoStart, isoEnd) in slices) {
+            var attempt = 0
+            var sliceDone = false
+            while (attempt < 2 && !sliceDone) {
+                val token = try {
+                    if (attempt == 0) authManager.getValidAccessToken()
+                    else runBlocking(Dispatchers.IO) { authManager.refreshAccessToken() }
+                } catch (_: Exception) {
+                    return
+                }
+                val req = Request.Builder()
+                    .url(driveUrl)
+                    .header("Authorization", "Bearer $token")
+                    .header("Range", "bytes=$isoStart-$isoEnd")
+                    .header("Accept-Encoding", "identity")
+                    .get()
+                    .build()
+                var retry = false
+                client.newCall(req).execute().use { response ->
+                    if (response.code == 401 && attempt == 0) {
+                        retry = true
+                        return@use
+                    }
+                    if (!response.isSuccessful && response.code != 206) {
+                        return
+                    }
+                    val stream = response.body?.byteStream() ?: return
+                    while (true) {
+                        val n = stream.read(buffer)
+                        if (n < 0) break
+                        if (n > 0) out.write(buffer, 0, n)
+                    }
+                    sliceDone = true
+                }
+                if (retry) attempt += 1 else if (!sliceDone) return
+            }
+        }
+        out.flush()
+    }
+
+    private fun extractPgcRoute(rawTarget: String): PgcRoute? {
+        val parsed = runCatching { Uri.parse("http://localhost$rawTarget") }.getOrNull() ?: return null
+        val path = parsed.path ?: return null
+        if (!path.startsWith("/iso/")) return null
+        val parts = path.removePrefix("/iso/").split('/').filter { it.isNotEmpty() }
+        if (parts.size != 5 || !parts[1].equals("vts", true) || !parts[3].equals("pgc", true)) {
+            return null
+        }
+        val fileId = Uri.decode(parts[0])
+        val vtsNum = parts[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val pgcFile = parts[4].lowercase(Locale.US)
+        if (!pgcFile.endsWith(".vob")) return null
+        val pgcIndex = pgcFile.removeSuffix(".vob").toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        return if (fileId.isNotBlank()) PgcRoute(fileId, vtsNum, pgcIndex) else null
+    }
+
+    private fun mapCellsToIsoSegments(cells: List<DvdCell>, vtsSegments: List<IsoVobSegment>): List<IsoVobSegment> {
+        val merged = mutableListOf<IsoVobSegment>()
+        for (cell in cells) {
+            if (cell.vtsByteLength <= 0L) continue
+            val slices = mapRangeAcrossSegments(
+                vtsSegments,
+                cell.vtsByteOffset,
+                cell.vtsByteOffset + cell.vtsByteLength - 1L
+            )
+            for ((isoStart, isoEnd) in slices) {
+                val len = isoEnd - isoStart + 1L
+                val last = merged.lastOrNull()
+                if (last != null && last.byteOffset + last.byteLength == isoStart) {
+                    merged[merged.lastIndex] = last.copy(byteLength = last.byteLength + len)
+                } else {
+                    merged.add(IsoVobSegment("PGC", isoStart, len))
+                }
+            }
+        }
+        return merged
+    }
+
+    private fun mapRangeAcrossSegments(
+        segments: List<IsoVobSegment>,
+        start: Long,
+        end: Long
+    ): List<Pair<Long, Long>> {
+        val out = mutableListOf<Pair<Long, Long>>()
+        var cursor = 0L
+        for (seg in segments) {
+            val segStart = cursor
+            val segEnd = cursor + seg.byteLength - 1L
+            cursor += seg.byteLength
+            if (segEnd < start) continue
+            if (segStart > end) break
+            val localStart = maxOf(start, segStart) - segStart
+            val localEnd = minOf(end, segEnd) - segStart
+            out.add((seg.byteOffset + localStart) to (seg.byteOffset + localEnd))
+        }
+        return out
+    }
+
     private fun extractStreamTarget(rawTarget: String): StreamTarget? {
         val parsed = runCatching { Uri.parse("http://localhost$rawTarget") }.getOrNull()
         val queryId = parsed?.getQueryParameter("fileId") ?: parsed?.getQueryParameter("id")
@@ -920,4 +1211,372 @@ internal fun mergeCookieHeaders(vararg rawHeaders: String?): String {
         }
     }
     return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+}
+
+private class KotlinIsoDiscReader(
+    private val totalSize: Long,
+    private val readBytes: (offset: Long, length: Int) -> ByteArray
+) {
+    private data class UdfLongAd(val len: Long, val extType: Int, val block: Long, val partRef: Int)
+    private data class UdfFileEntry(val infoLength: Long, val extents: List<Pair<Long, Long>>)
+    private data class UdfDirItem(val name: String, val isDir: Boolean, val icb: UdfLongAd)
+    private data class IsoDirItem(val name: String, val lba: Long, val length: Long, val isDir: Boolean)
+
+    fun scanStructure(): LocalStreamProxy.IsoDiscStructure {
+        val udf = runCatching { scanUdf() }.getOrNull()
+        if (udf != null && udf.titles.isNotEmpty()) return udf
+        val iso = runCatching { scanIso9660() }.getOrNull()
+        if (iso != null && iso.titles.isNotEmpty()) return iso
+        return LocalStreamProxy.IsoDiscStructure(emptyList(), emptyMap())
+    }
+
+    private fun scanUdf(): LocalStreamProxy.IsoDiscStructure {
+        val empty = LocalStreamProxy.IsoDiscStructure(emptyList(), emptyMap())
+        val avdpCandidates = listOf(
+            256L * SECTOR_SIZE,
+            maxOf(totalSize - SECTOR_SIZE, 0L),
+            maxOf(totalSize - 257L * SECTOR_SIZE, 0L)
+        )
+        var mvdsLoc = 0L
+        var mvdsLen = 0L
+        for (pos in avdpCandidates) {
+            if (pos + 32L > totalSize) continue
+            val avdp = readBytes(pos, SECTOR_SIZE.toInt())
+            if (avdp.size >= 24 && u16le(avdp, 0) == 2) {
+                val len = u32le(avdp, 16)
+                val loc = u32le(avdp, 20)
+                if (len > 0L && loc > 0L) {
+                    mvdsLoc = loc
+                    mvdsLen = len
+                    break
+                }
+            }
+        }
+        if (mvdsLoc == 0L) return empty
+
+        val sectorCount = ((mvdsLen + SECTOR_SIZE - 1L) / SECTOR_SIZE).toInt().coerceIn(1, 64)
+        val partitions = HashMap<Int, Long>()
+        val partMapRefToNum = HashMap<Int, Int>()
+        var blockSize = SECTOR_SIZE
+        var fsdAd: UdfLongAd? = null
+
+        for (i in 0 until sectorCount) {
+            val secOff = mvdsLoc * SECTOR_SIZE + i * SECTOR_SIZE
+            if (secOff + SECTOR_SIZE > totalSize) break
+            val sec = readBytes(secOff, SECTOR_SIZE.toInt())
+            if (sec.size < 16) break
+            val tagId = u16le(sec, 0)
+            if (tagId == 8) break
+            if (tagId == 5 && sec.size >= 196) {
+                partitions[u16le(sec, 22)] = u32le(sec, 188)
+            } else if (tagId == 6 && sec.size >= 440) {
+                val lbs = u32le(sec, 212)
+                if (lbs > 0L) blockSize = lbs
+                fsdAd = readLongAd(sec, 248)
+                val mapLen = u32le(sec, 264).toInt()
+                val numMaps = u32le(sec, 268).toInt()
+                var mOff = 440
+                var refIdx = 0
+                while (refIdx < numMaps && mOff + 2 <= sec.size && mOff - 440 < mapLen) {
+                    val mapType = u8(sec, mOff)
+                    val entryLen = u8(sec, mOff + 1)
+                    if (entryLen < 2) break
+                    if (mapType == 1 && entryLen >= 6 && mOff + 6 <= sec.size) {
+                        partMapRefToNum[refIdx] = u16le(sec, mOff + 4)
+                    }
+                    mOff += entryLen
+                    refIdx += 1
+                }
+            }
+        }
+
+        fun partByteStart(partRef: Int): Long? {
+            val partNum = partMapRefToNum[partRef] ?: partRef
+            val startSec = partitions[partNum] ?: partitions.values.firstOrNull() ?: return null
+            return startSec * SECTOR_SIZE
+        }
+
+        val resolvedFsdAd = fsdAd ?: return empty
+        val fsdBase = partByteStart(resolvedFsdAd.partRef) ?: return empty
+        val fsdOff = fsdBase + resolvedFsdAd.block * blockSize
+        if (fsdOff + 416L > totalSize) return empty
+        val fsd = readBytes(fsdOff, blockSize.toInt())
+        if (fsd.size < 416 || u16le(fsd, 0) != 256) return empty
+        val rootIcb = readLongAd(fsd, 400)
+
+        val rootFe = readUdfEntry(rootIcb, blockSize, ::partByteStart) ?: return empty
+        val videoTs = readUdfDir(rootFe).firstOrNull { it.isDir && it.name.equals("VIDEO_TS", true) } ?: return empty
+        val videoTsFe = readUdfEntry(videoTs.icb, blockSize, ::partByteStart) ?: return empty
+
+        val collected = HashMap<Int, MutableList<Pair<Int, List<LocalStreamProxy.IsoVobSegment>>>>()
+        val ifos = HashMap<Int, List<LocalStreamProxy.IsoVobSegment>>()
+        for (entry in readUdfDir(videoTsFe)) {
+            if (entry.isDir) continue
+            val vobMatch = VTS_REGEX.matchEntire(entry.name)
+            val ifoMatch = IFO_REGEX.matchEntire(entry.name)
+            if (vobMatch == null && ifoMatch == null) continue
+            val fe = readUdfEntry(entry.icb, blockSize, ::partByteStart) ?: continue
+            val segs = fe.extents.map { LocalStreamProxy.IsoVobSegment(entry.name.uppercase(Locale.US), it.first, it.second) }
+            if (segs.isEmpty()) continue
+            if (vobMatch != null) {
+                val vts = vobMatch.groupValues[1].toInt()
+                val part = vobMatch.groupValues[2].toInt()
+                collected.getOrPut(vts) { mutableListOf() }.add(part to segs)
+            } else if (ifoMatch != null) {
+                ifos[ifoMatch.groupValues[1].toInt()] = segs
+            }
+        }
+        return LocalStreamProxy.IsoDiscStructure(buildTitleSets(collected), ifos)
+    }
+
+    private fun readUdfEntry(
+        icb: UdfLongAd,
+        blockSize: Long,
+        partBase: (Int) -> Long?
+    ): UdfFileEntry? {
+        val base = partBase(icb.partRef) ?: return null
+        val feOff = base + icb.block * blockSize
+        if (feOff + 176L > totalSize) return null
+        val fe = readBytes(feOff, blockSize.toInt())
+        if (fe.size < 176) return null
+        val tagId = u16le(fe, 0)
+        if (tagId != 261 && tagId != 266) return null
+
+        val adType = u16le(fe, 34) and 0x07
+        val infoLength = u64le(fe, 56)
+        val lEaOff = if (tagId == 266) 208 else 168
+        val lAdOff = if (tagId == 266) 212 else 172
+        val baseAdOff = if (tagId == 266) 216 else 176
+        if (fe.size < baseAdOff) return null
+
+        val lEa = u32le(fe, lEaOff).toInt()
+        val lAd = u32le(fe, lAdOff).toInt()
+        val adStart = baseAdOff + lEa
+        if (adStart < 0 || adStart + lAd > fe.size) return null
+
+        val extents = mutableListOf<Pair<Long, Long>>()
+        if (adType == 3) {
+            extents.add((feOff + adStart) to minOf(lAd.toLong(), infoLength))
+        } else {
+            var remaining = infoLength
+            var pos = adStart
+            var endPos = adStart + lAd
+            var buf = fe
+            var hops = 0
+            while (hops < 16 && remaining > 0L) {
+                var continued = false
+                when (adType) {
+                    0 -> while (pos + 8 <= endPos && remaining > 0L) {
+                        val rawLen = u32le(buf, pos)
+                        val extType = ((rawLen ushr 30) and 0x03L).toInt()
+                        val extLen = rawLen and 0x3FFF_FFFFL
+                        val loc = u32le(buf, pos + 4)
+                        pos += 8
+                        if (extLen == 0L) break
+                        if (extType == 3) {
+                            val nextOff = base + loc * blockSize
+                            if (nextOff + extLen > totalSize) break
+                            buf = readBytes(nextOff, minOf(extLen, 65_536L).toInt())
+                            pos = 0
+                            endPos = buf.size
+                            hops += 1
+                            continued = true
+                            break
+                        }
+                        if (extType == 0) {
+                            val clamped = minOf(extLen, remaining)
+                            extents.add((base + loc * blockSize) to clamped)
+                            remaining -= clamped
+                        }
+                    }
+
+                    1 -> while (pos + 16 <= endPos && remaining > 0L) {
+                        val ad = readLongAd(buf, pos)
+                        pos += 16
+                        if (ad.len == 0L) break
+                        val adBase = partBase(ad.partRef) ?: continue
+                        if (ad.extType == 3) {
+                            val nextOff = adBase + ad.block * blockSize
+                            if (nextOff + ad.len > totalSize) break
+                            buf = readBytes(nextOff, minOf(ad.len, 65_536L).toInt())
+                            pos = 0
+                            endPos = buf.size
+                            hops += 1
+                            continued = true
+                            break
+                        }
+                        if (ad.extType == 0) {
+                            val clamped = minOf(ad.len, remaining)
+                            extents.add((adBase + ad.block * blockSize) to clamped)
+                            remaining -= clamped
+                        }
+                    }
+
+                    2 -> while (pos + 20 <= endPos && remaining > 0L) {
+                        val rawLen = u32le(buf, pos)
+                        val extType = ((rawLen ushr 30) and 0x03L).toInt()
+                        val extLen = rawLen and 0x3FFF_FFFFL
+                        val loc = u32le(buf, pos + 12)
+                        val pRef = u16le(buf, pos + 16)
+                        pos += 20
+                        if (extLen == 0L) break
+                        if (extType == 0) {
+                            val adBase = partBase(pRef) ?: continue
+                            val clamped = minOf(extLen, remaining)
+                            extents.add((adBase + loc * blockSize) to clamped)
+                            remaining -= clamped
+                        }
+                    }
+                }
+                if (!continued) break
+            }
+        }
+        return UdfFileEntry(infoLength, extents)
+    }
+
+    private fun readUdfDir(entry: UdfFileEntry): List<UdfDirItem> {
+        if (entry.infoLength <= 0L || entry.infoLength > 4L * 1024L * 1024L) return emptyList()
+        val baos = ByteArrayOutputStream(entry.infoLength.toInt())
+        for ((off, len) in entry.extents) {
+            baos.write(readBytes(off, len.toInt()))
+        }
+        val buf = baos.toByteArray()
+        val items = mutableListOf<UdfDirItem>()
+        var pos = 0
+        while (pos + 38 <= buf.size) {
+            if (u16le(buf, pos) != 257) break
+            val chars = u8(buf, pos + 18)
+            val lFi = u8(buf, pos + 19)
+            val icb = readLongAd(buf, pos + 20)
+            val lIu = u16le(buf, pos + 36)
+            val fiStart = pos + 38 + lIu
+            val fidLen = (38 + lIu + lFi + 3) and 3.inv()
+            if (fidLen <= 0 || fiStart + lFi > buf.size) break
+            val isDeleted = (chars and 0x04) != 0
+            val isParent = (chars and 0x08) != 0
+            val isDir = (chars and 0x02) != 0
+            if (!isDeleted && !isParent && lFi > 0) {
+                val name = decodeDString(buf, fiStart, lFi)
+                if (name.isNotEmpty()) items.add(UdfDirItem(name, isDir, icb))
+            }
+            pos += fidLen
+        }
+        return items
+    }
+
+    private fun decodeDString(data: ByteArray, offset: Int, length: Int): String {
+        if (length < 2) return ""
+        return when (u8(data, offset)) {
+            8 -> String(data, offset + 1, length - 1, Charsets.ISO_8859_1)
+            16 -> String(data, offset + 1, length - 1, Charsets.UTF_16BE)
+            else -> ""
+        }
+    }
+
+    private fun scanIso9660(): LocalStreamProxy.IsoDiscStructure {
+        val empty = LocalStreamProxy.IsoDiscStructure(emptyList(), emptyMap())
+        val pvdOff = 16L * SECTOR_SIZE
+        if (pvdOff + SECTOR_SIZE > totalSize) return empty
+        val pvd = readBytes(pvdOff, SECTOR_SIZE.toInt())
+        if (pvd.size < 190 || u8(pvd, 0) != 1 || String(pvd, 1, 5, Charsets.US_ASCII) != "CD001") {
+            return empty
+        }
+        val blockSize = maxOf(u16le(pvd, 128).toLong(), SECTOR_SIZE)
+        val rootLba = u32le(pvd, 158)
+        val rootLen = u32le(pvd, 166)
+        if (rootLen <= 0L || rootLen > 4L * 1024L * 1024L) return empty
+
+        val videoTs = readIsoDir(rootLba, rootLen, blockSize)
+            .firstOrNull { it.isDir && it.name.equals("VIDEO_TS", true) } ?: return empty
+
+        val byName = HashMap<String, MutableList<LocalStreamProxy.IsoVobSegment>>()
+        for (item in readIsoDir(videoTs.lba, videoTs.length, blockSize)) {
+            if (item.isDir) continue
+            val upper = item.name.uppercase(Locale.US)
+            byName.getOrPut(upper) { mutableListOf() }.add(
+                LocalStreamProxy.IsoVobSegment(upper, item.lba * blockSize, item.length)
+            )
+        }
+
+        val collected = HashMap<Int, MutableList<Pair<Int, List<LocalStreamProxy.IsoVobSegment>>>>()
+        val ifos = HashMap<Int, List<LocalStreamProxy.IsoVobSegment>>()
+        for ((upper, segs) in byName) {
+            val vobMatch = VTS_REGEX.matchEntire(upper)
+            val ifoMatch = IFO_REGEX.matchEntire(upper)
+            if (vobMatch != null) {
+                collected.getOrPut(vobMatch.groupValues[1].toInt()) { mutableListOf() }
+                    .add(vobMatch.groupValues[2].toInt() to segs)
+            } else if (ifoMatch != null) {
+                ifos[ifoMatch.groupValues[1].toInt()] = segs
+            }
+        }
+        return LocalStreamProxy.IsoDiscStructure(buildTitleSets(collected), ifos)
+    }
+
+    private fun readIsoDir(lba: Long, length: Long, blockSize: Long): List<IsoDirItem> {
+        val off = lba * blockSize
+        if (off < 0L || off + length > totalSize) return emptyList()
+        val buf = readBytes(off, length.toInt())
+        val items = mutableListOf<IsoDirItem>()
+        var pos = 0
+        val bs = blockSize.toInt()
+        while (pos < buf.size) {
+            val recLen = u8(buf, pos)
+            if (recLen == 0) {
+                val next = ((pos / bs) + 1) * bs
+                if (next <= pos) break
+                pos = next
+                continue
+            }
+            if (pos + recLen > buf.size || recLen < 34) break
+            val extentLba = u32le(buf, pos + 2)
+            val extentLen = u32le(buf, pos + 10)
+            val flags = u8(buf, pos + 25)
+            val nameLen = u8(buf, pos + 32)
+            if (nameLen > 0 && pos + 33 + nameLen <= buf.size) {
+                val raw = String(buf, pos + 33, nameLen, Charsets.ISO_8859_1).substringBefore(';')
+                if (raw != "\u0000" && raw != "\u0001") {
+                    items.add(IsoDirItem(raw, extentLba, extentLen, (flags and 0x02) != 0))
+                }
+            }
+            pos += recLen
+        }
+        return items
+    }
+
+    private fun buildTitleSets(
+        grouped: Map<Int, List<Pair<Int, List<LocalStreamProxy.IsoVobSegment>>>>
+    ): List<LocalStreamProxy.IsoTitleSet> {
+        return grouped.keys.sorted().mapNotNull { vtsNum ->
+            val segs = grouped[vtsNum].orEmpty().sortedBy { it.first }.flatMap { it.second }
+            val total = segs.sumOf { it.byteLength }
+            if (total > 0L) LocalStreamProxy.IsoTitleSet(vtsNum, segs, total) else null
+        }
+    }
+
+    private fun readLongAd(data: ByteArray, offset: Int): UdfLongAd {
+        val rawLen = u32le(data, offset)
+        return UdfLongAd(
+            len = rawLen and 0x3FFF_FFFFL,
+            extType = ((rawLen ushr 30) and 0x03L).toInt(),
+            block = u32le(data, offset + 4),
+            partRef = u16le(data, offset + 8)
+        )
+    }
+
+    private fun u8(data: ByteArray, offset: Int): Int = data[offset].toInt() and 0xFF
+    private fun u16le(data: ByteArray, offset: Int): Int = u8(data, offset) or (u8(data, offset + 1) shl 8)
+    private fun u32le(data: ByteArray, offset: Int): Long =
+        u8(data, offset).toLong() or
+            (u8(data, offset + 1).toLong() shl 8) or
+            (u8(data, offset + 2).toLong() shl 16) or
+            (u8(data, offset + 3).toLong() shl 24)
+    private fun u64le(data: ByteArray, offset: Int): Long =
+        u32le(data, offset) or (u32le(data, offset + 4) shl 32)
+
+    companion object {
+        private const val SECTOR_SIZE = 2048L
+        private val VTS_REGEX = Regex("""^VTS_(\d{2})_([1-9]\d*)\.VOB$""", RegexOption.IGNORE_CASE)
+        private val IFO_REGEX = Regex("""^VTS_(\d{2})_0\.IFO$""", RegexOption.IGNORE_CASE)
+    }
 }
