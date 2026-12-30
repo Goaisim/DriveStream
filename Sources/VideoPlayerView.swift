@@ -402,7 +402,7 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     }
 
     func performDvdNav(_ action: VLCMediaPlaybackNavigationAction) {
-        player.performNavigationAction(action)
+        player.perform(action)
     }
 
     func openDvdRootMenu() {
@@ -452,7 +452,7 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         currentVlcChapterIndex = Int(player.currentChapterIndex)
 
         if currentVlcTitleIndex >= 0 {
-            let rawChapters = (player.chapterDescriptionsOfTitle(Int32(currentVlcTitleIndex)) as? [[AnyHashable: Any]]) ?? []
+            let rawChapters = (player.chapterDescriptions(ofTitle: Int32(currentVlcTitleIndex)) as? [[AnyHashable: Any]]) ?? []
             vlcChapters = rawChapters.enumerated().map { idx, dict in
                 let rawName = (dict[VLCChapterDescriptionName] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let name = rawName.isEmpty ? String(format: "Chapter %02d", idx + 1) : rawName
