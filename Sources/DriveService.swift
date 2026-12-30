@@ -50,8 +50,19 @@ struct DriveFile: Identifiable, Codable, Hashable {
         effectiveMimeType == "application/vnd.google-apps.folder"
     }
 
+    var isIso: Bool {
+        guard !isFolder else { return false }
+        if name.lowercased().hasSuffix(".iso") {
+            return true
+        }
+        return effectiveMimeType.lowercased() == "application/x-iso9660-image"
+    }
+
     var isSupportedVideo: Bool {
         guard !isFolder else { return false }
+        if isIso {
+            return true
+        }
         if effectiveMimeType.lowercased().hasPrefix("video/") {
             return true
         }
@@ -60,6 +71,9 @@ struct DriveFile: Identifiable, Codable, Hashable {
     }
 
     var prefersVLCPlayer: Bool {
+        if isIso {
+            return true
+        }
         let nativeExtensions: Set<String> = ["mp4", "m4v", "mov"]
         if nativeExtensions.contains(fileExtension) {
             return false
@@ -100,7 +114,7 @@ final class DriveService {
         let trimmedFolder = folderID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         if trimmedFolder.isEmpty {
-            let mediaFilter = "mimeType != 'application/vnd.google-apps.folder' and (mimeType contains 'video/' or name contains '.mp4' or name contains '.m4v' or name contains '.mov' or name contains '.mkv' or name contains '.avi')"
+            let mediaFilter = "mimeType != 'application/vnd.google-apps.folder' and (mimeType contains 'video/' or mimeType = 'application/x-iso9660-image' or mimeType = 'application/x-cd-image' or name contains '.mp4' or name contains '.m4v' or name contains '.mov' or name contains '.mkv' or name contains '.avi' or name contains '.iso')"
             let query = "trashed = false and \(mediaFilter)"
             var videos = try await listAllPages(query: query, folderName: nil, authManager: authManager)
             videos = videos.filter(\.isSupportedVideo)

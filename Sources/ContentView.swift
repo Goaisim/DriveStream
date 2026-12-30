@@ -19,6 +19,14 @@ struct MediaItem: Identifiable, Hashable {
         parsed.episodeCode
     }
 
+    var discLabel: String? {
+        parsed.discLabel
+    }
+
+    var isIso: Bool {
+        file.isIso
+    }
+
     var episodeTitle: String? {
         metadata?.episodeTitle
     }
@@ -53,6 +61,14 @@ struct ShowGroup: Identifiable, Hashable {
 
     var isSeries: Bool {
         items.count > 1 || items.contains(where: { $0.parsed.isEpisode })
+    }
+
+    var hasIso: Bool {
+        items.contains(where: \.isIso)
+    }
+
+    var allIso: Bool {
+        !items.isEmpty && items.allSatisfy(\.isIso)
     }
 }
 
@@ -195,6 +211,8 @@ final class LibraryViewModel: ObservableObject {
             displayTitle = "\(item.showTitle) • \(code) \(epTitle)"
         } else if let code = item.episodeCode {
             displayTitle = "\(item.showTitle) • \(code)"
+        } else if let disc = item.discLabel {
+            displayTitle = "\(item.showTitle) • \(disc)"
         } else {
             displayTitle = item.showTitle
         }
@@ -204,6 +222,8 @@ final class LibraryViewModel: ObservableObject {
             shortTitle = "\(code) • \(epTitle)"
         } else if let code = item.episodeCode {
             shortTitle = code
+        } else if let disc = item.discLabel {
+            shortTitle = item.isIso ? "\(disc) (DVD ISO)" : disc
         } else {
             shortTitle = item.file.name
         }
@@ -213,9 +233,10 @@ final class LibraryViewModel: ObservableObject {
             title: displayTitle,
             shortTitle: shortTitle,
             subtitle: item.file.formattedSize,
-            episodeCode: item.episodeCode,
+            episodeCode: item.episodeCode ?? item.discLabel,
             stillURL: item.stillURL,
-            prefersVLC: item.file.prefersVLCPlayer
+            prefersVLC: item.file.prefersVLCPlayer,
+            isIso: item.isIso
         )
     }
 
@@ -862,13 +883,24 @@ private struct ContinueWatchingCard: View {
                 .cornerRadius(12)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    if let code = item.episodeCode {
-                        Text(code)
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
+                    HStack(spacing: 4) {
+                        if item.isIso {
+                            Text("DVD ISO")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.92))
+                                .clipShape(Capsule())
+                        }
+                        if let badge = item.episodeCode ?? item.discLabel {
+                            Text(badge)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.ultraThinMaterial)
+                                .clipShape(Capsule())
+                        }
                     }
 
                     ProgressView(value: progress.fraction)
@@ -921,25 +953,50 @@ private struct ShowCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .topTrailing) {
+            ZStack {
                 Color.white.opacity(0.06)
                     .frame(height: 225)
                     .overlay {
-                        RemoteThumbnailView(url: group.posterURL, fallbackSymbol: group.isSeries ? "tv" : "film")
+                        RemoteThumbnailView(url: group.posterURL, fallbackSymbol: group.hasIso ? "opticaldisc" : (group.isSeries ? "tv" : "film"))
                             .aspectRatio(2 / 3, contentMode: .fill)
                     }
                     .frame(height: 225)
                     .clipped()
                     .cornerRadius(12)
 
+                if group.hasIso {
+                    VStack {
+                        HStack {
+                            Text("DVD ISO")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(0.92))
+                                .clipShape(Capsule())
+                                .padding(8)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                }
+
                 if group.isSeries {
-                    Text("\(group.items.count) ep")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(.black.opacity(0.78))
-                        .clipShape(Capsule())
-                        .padding(8)
+                    VStack {
+                        HStack {
+                            Spacer()
+                            let unit = group.allIso ? (group.items.count == 1 ? "disc" : "discs") : "ep"
+                            Text("\(group.items.count) \(unit)")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(.black.opacity(0.78))
+                                .clipShape(Capsule())
+                                .padding(8)
+                        }
+                        Spacer()
+                    }
                 }
             }
             .frame(height: 225)
@@ -985,8 +1042,12 @@ private struct ShowDetailView: View {
         _selectedSeason = State(initialValue: fallbackGroup.seasons.first)
     }
 
+    private var showSeasonPicker: Bool {
+        group.seasons.count > 1 && group.items.allSatisfy { $0.parsed.season != nil }
+    }
+
     private var filteredItems: [MediaItem] {
-        guard let selectedSeason, !group.seasons.isEmpty else {
+        guard showSeasonPicker, let selectedSeason else {
             return group.items
         }
         return group.items.filter { $0.parsed.season == selectedSeason }
@@ -995,7 +1056,7 @@ private struct ShowDetailView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
-                if group.seasons.count > 1 {
+                if showSeasonPicker {
                     Picker("Season", selection: $selectedSeason) {
                         ForEach(group.seasons, id: \.self) { season in
                             Text("Season \(season)").tag(Optional(season))
@@ -1070,7 +1131,16 @@ private struct EpisodeRow: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    if let code = item.episodeCode {
+                    if item.isIso {
+                        Text("DVD ISO")
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.92))
+                            .clipShape(Capsule())
+                    }
+                    if let code = item.episodeCode ?? item.discLabel {
                         Text(code)
                             .font(.caption.bold())
                             .foregroundStyle(.blue)
@@ -1105,6 +1175,9 @@ private struct EpisodeRow: View {
     private var displayName: String {
         if let epTitle = item.episodeTitle, !epTitle.isEmpty, epTitle != item.episodeCode {
             return epTitle
+        }
+        if let disc = item.discLabel {
+            return "\(item.showTitle) • \(disc)"
         }
         return item.file.name
     }

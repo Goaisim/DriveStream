@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,10 +35,17 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Album
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Gamepad
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
@@ -73,6 +81,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -109,7 +118,22 @@ data class PlayerEpisode(
     val referer: String = "",
     val origin: String = "",
     val userAgent: String = "",
-    val isLiveStream: Boolean = false
+    val isLiveStream: Boolean = false,
+    val isIso: Boolean = false
+)
+
+private data class VlcTitleOption(
+    val index: Int,
+    val name: String,
+    val durationMs: Long,
+    val isMenu: Boolean
+)
+
+private data class VlcChapterOption(
+    val index: Int,
+    val name: String,
+    val timeOffsetMs: Long,
+    val durationMs: Long
 )
 
 private data class VlcTrackOption(
@@ -169,10 +193,21 @@ fun VlcPlayerScreen(
     var seekIgnoreUntilMs by remember { mutableLongStateOf(0L) }
     var lastSavedAtMs by remember { mutableLongStateOf(0L) }
 
-    var showHud by remember { mutableStateOf(true) }
+    var showHud by remember { mutableStateOf(!initialEpisode.isIso) }
     var hudInteractionTick by remember { mutableIntStateOf(0) }
     var skipFeedback by remember { mutableStateOf<String?>(null) }
     var skipFeedbackTick by remember { mutableIntStateOf(0) }
+
+    var isDvdMenuMode by remember { mutableStateOf(initialEpisode.isIso) }
+    var showDvdModeBanner by remember { mutableStateOf(initialEpisode.isIso) }
+    var dvdBannerTick by remember { mutableIntStateOf(if (initialEpisode.isIso) 1 else 0) }
+    var showDvdRemotePad by remember { mutableStateOf(false) }
+    var showDiscTitlesDrawer by remember { mutableStateOf(false) }
+    var dvdTitles by remember { mutableStateOf<List<VlcTitleOption>>(emptyList()) }
+    var dvdChapters by remember { mutableStateOf<List<VlcChapterOption>>(emptyList()) }
+    var currentTitleIndex by remember { mutableIntStateOf(-1) }
+    var currentChapterIndex by remember { mutableIntStateOf(-1) }
+    var selectedDrawerTitleIndex by remember { mutableIntStateOf(-1) }
 
     var showEpisodeDrawer by remember { mutableStateOf(false) }
     var showAudioDialog by remember { mutableStateOf(false) }
@@ -194,12 +229,16 @@ fun VlcPlayerScreen(
         LibVLC(
             context,
             arrayListOf(
-                "--network-caching=1000",
+                "--network-caching=${if (initialEpisode.isIso || queue.any { it.isIso }) 1500 else 1000}",
                 "--file-caching=1000",
                 "--clock-jitter=0",
                 "--aout=android_audiotrack",
                 "--no-sub-autodetect-file"
-            )
+            ).apply {
+                if (initialEpisode.isIso || queue.any { it.isIso }) {
+                    add("--dvdnav-menu")
+                }
+            }
         )
     }
     val mediaPlayer = remember(libVlc) { MediaPlayer(libVlc) }
@@ -303,7 +342,7 @@ fun VlcPlayerScreen(
         val sTracks = mediaPlayer.spuTracks?.map { VlcTrackOption(it.id, it.name) }.orEmpty()
         subtitleTracks = sTracks
 
-        if (!userToggledSubtitles) {
+        if (!userToggledSubtitles && !currentEpisode.isIso) {
             if (mediaPlayer.spuTrack != -1) {
                 mediaPlayer.spuTrack = -1
             }
@@ -311,6 +350,52 @@ fun VlcPlayerScreen(
         } else {
             currentSubtitleTrackId = mediaPlayer.spuTrack
         }
+    }
+
+    fun refreshDiscStructure(titleOverride: Int? = null) {
+        if (!currentEpisode.isIso || activeEngine != DriveVideoEngine.VLC) return
+        val titles = runCatching { mediaPlayer.titles }.getOrNull()
+        dvdTitles = titles?.mapIndexed { idx, t ->
+            val label = t.name?.takeIf { it.isNotBlank() }
+                ?: if (t.isMenu) "Menu $idx" else String.format(Locale.US, "Title %02d", idx)
+            VlcTitleOption(index = idx, name = label, durationMs = t.duration, isMenu = t.isMenu)
+        }.orEmpty()
+        val activeTitle = runCatching { mediaPlayer.title }.getOrDefault(-1)
+        currentTitleIndex = activeTitle
+        currentChapterIndex = runCatching { mediaPlayer.chapter }.getOrDefault(-1)
+        val inspectTitle = titleOverride ?: selectedDrawerTitleIndex.takeIf { it in dvdTitles.indices } ?: activeTitle
+        dvdChapters = if (inspectTitle >= 0) {
+            runCatching { mediaPlayer.getChapters(inspectTitle) }.getOrNull()?.mapIndexed { idx, c ->
+                val label = c.name?.takeIf { it.isNotBlank() }
+                    ?: String.format(Locale.US, "Chapter %02d", idx + 1)
+                VlcChapterOption(index = idx, name = label, timeOffsetMs = c.timeOffset, durationMs = c.duration)
+            }.orEmpty()
+        } else {
+            emptyList()
+        }
+    }
+
+    fun sendDvdNav(action: Int, label: String? = null) {
+        runCatching { mediaPlayer.navigate(action) }
+        if (label != null) {
+            skipFeedback = label
+            skipFeedbackTick += 1
+        }
+        hudInteractionTick += 1
+    }
+
+    fun navigateToRootMenu() {
+        val menuIdx = dvdTitles.firstOrNull { it.isMenu }?.index ?: 0
+        runCatching { mediaPlayer.title = menuIdx }
+        isDvdMenuMode = true
+        showHud = false
+        showDvdRemotePad = false
+        showDiscTitlesDrawer = false
+        showDvdModeBanner = true
+        dvdBannerTick += 1
+        skipFeedback = "Root DVD Menu"
+        skipFeedbackTick += 1
+        refreshDiscStructure()
     }
 
     fun toggleClosedCaptions() {
@@ -347,11 +432,13 @@ fun VlcPlayerScreen(
     ) {
         if (episode.id != currentEpisode.id) {
             saveProgress(force = true)
+            proxy.clearCache()
         }
         mediaPlayer.stop()
         releaseActiveExoPlayer()
 
-        activeEngine = engineOverride
+        val effectiveEngine = if (episode.isIso) DriveVideoEngine.VLC else engineOverride
+        activeEngine = effectiveEngine
         currentEpisode = episode
         pendingResumeSec = overrideResumeSec?.takeIf { it > 1.0 }
         isLoading = true
@@ -368,8 +455,25 @@ fun VlcPlayerScreen(
         didAttemptResume = false
         seekIgnoreUntilMs = 0L
         errorMessage = null
+        isDvdMenuMode = episode.isIso
+        showDvdRemotePad = false
+        showDiscTitlesDrawer = false
+        dvdTitles = emptyList()
+        dvdChapters = emptyList()
+        currentTitleIndex = -1
+        currentChapterIndex = -1
+        selectedDrawerTitleIndex = -1
+        if (episode.isIso) {
+            showHud = false
+            showDvdModeBanner = true
+            dvdBannerTick += 1
+        }
         val directUrl = episode.streamUrl?.trim()?.takeIf { it.isNotEmpty() }
-        statusMessage = if (directUrl != null) "Connecting to live stream…" else "Connecting to Drive proxy…"
+        statusMessage = when {
+            directUrl != null -> "Connecting to live stream…"
+            episode.isIso -> "Opening DVD ISO via block cache…"
+            else -> "Connecting to Drive proxy…"
+        }
 
         if (!proxy.ensureStarted()) {
             isLoading = false
@@ -385,10 +489,10 @@ fun VlcPlayerScreen(
             )
             proxy.hlsStreamUrl(directUrl, sid)
         } else {
-            proxy.streamUrl(episode.id)
+            proxy.streamUrl(episode.id, isIso = episode.isIso)
         }
 
-        if (engineOverride == DriveVideoEngine.EXOPLAYER) {
+        if (effectiveEngine == DriveVideoEngine.EXOPLAYER) {
             val renderersFactory = DefaultRenderersFactory(context)
                 .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
                 .setEnableDecoderFallback(true)
@@ -465,14 +569,20 @@ fun VlcPlayerScreen(
 
         val streamUri = Uri.parse(resolvedUrl)
         val media = Media(libVlc, streamUri).apply {
-            addOption(":network-caching=1000")
+            addOption(":network-caching=${if (episode.isIso) 1500 else 1000}")
             addOption(":file-caching=1000")
             addOption(":clock-jitter=0")
             addOption(":no-sub-autodetect-file")
+            if (episode.isIso) {
+                addOption(":dvdnav-menu")
+            }
         }
         mediaPlayer.media = media
         media.release()
-        mediaPlayer.spuTrack = -1
+        // Keep SPU enabled for DVD ISOs so menu highlight cursors stay visible.
+        if (!episode.isIso) {
+            mediaPlayer.spuTrack = -1
+        }
         mediaPlayer.play()
     }
 
@@ -520,12 +630,13 @@ fun VlcPlayerScreen(
                         runCatching {
                             mediaPlayer.setAudioDelay(driveSettings.audioDelayMs.value * 1000L)
                         }
-                        if (!didDisableInitialSubtitles && !userToggledSubtitles) {
+                        if (!didDisableInitialSubtitles && !userToggledSubtitles && !currentEpisode.isIso) {
                             didDisableInitialSubtitles = true
                             mediaPlayer.spuTrack = -1
                             currentSubtitleTrackId = -1
                         }
                         refreshTracks()
+                        refreshDiscStructure()
                     }
 
                     MediaPlayer.Event.Paused -> {
@@ -534,18 +645,20 @@ fun VlcPlayerScreen(
                     }
 
                     MediaPlayer.Event.Vout, MediaPlayer.Event.ESAdded -> {
-                        if (!didDisableInitialSubtitles && !userToggledSubtitles && mediaPlayer.spuTrack != -1) {
+                        if (!didDisableInitialSubtitles && !userToggledSubtitles && !currentEpisode.isIso && mediaPlayer.spuTrack != -1) {
                             didDisableInitialSubtitles = true
                             mediaPlayer.spuTrack = -1
                             currentSubtitleTrackId = -1
                         }
                         refreshTracks()
+                        refreshDiscStructure()
                     }
 
                     MediaPlayer.Event.LengthChanged -> {
                         if (event.lengthChanged > 0) {
                             durationSec = event.lengthChanged / 1000.0
                         }
+                        refreshDiscStructure()
                     }
 
                     MediaPlayer.Event.TimeChanged -> {
@@ -566,17 +679,20 @@ fun VlcPlayerScreen(
                             pendingResumeSec = null
                             if (manualSec != null && manualSec > 1.0) {
                                 seekTo(manualSec)
-                            } else if (!currentEpisode.isLiveStream) {
+                            } else if (!currentEpisode.isLiveStream && !currentEpisode.isIso) {
                                 val saved = playbackStore.progress(currentEpisode.id)
                                 if (saved != null && saved.position > 1.0 && saved.position / durationSec < 0.95) {
                                     seekTo(saved.position)
                                 }
                             }
                         }
-                        if (!didDisableInitialSubtitles && !userToggledSubtitles) {
+                        if (!didDisableInitialSubtitles && !userToggledSubtitles && !currentEpisode.isIso) {
                             didDisableInitialSubtitles = true
                             mediaPlayer.spuTrack = -1
                             currentSubtitleTrackId = -1
+                        }
+                        if (currentEpisode.isIso && dvdTitles.isEmpty()) {
+                            refreshDiscStructure()
                         }
                         saveProgress(force = false)
                     }
@@ -601,6 +717,7 @@ fun VlcPlayerScreen(
         onDispose {
             isPlayerDisposed = true
             persistAndSyncProgress()
+            proxy.clearCache()
             releaseActiveExoPlayer()
             mediaPlayer.setEventListener(null)
             mediaPlayer.stop()
@@ -627,16 +744,36 @@ fun VlcPlayerScreen(
     }
 
     // Auto-hide HUD after 5 seconds during active playback
-    LaunchedEffect(showHud, isPlaying, hudInteractionTick, showEpisodeDrawer, showAudioDialog, showSubtitleDialog) {
-        if (showHud && isPlaying && !showEpisodeDrawer && !showAudioDialog && !showSubtitleDialog) {
+    LaunchedEffect(
+        showHud,
+        isPlaying,
+        hudInteractionTick,
+        showEpisodeDrawer,
+        showDiscTitlesDrawer,
+        showDvdRemotePad,
+        showAudioDialog,
+        showSubtitleDialog
+    ) {
+        if (showHud && isPlaying && !showEpisodeDrawer && !showDiscTitlesDrawer &&
+            !showDvdRemotePad && !showAudioDialog && !showSubtitleDialog
+        ) {
             delay(5_000L)
             showHud = false
         }
     }
 
+    // Auto-fade DVD Menu Mode pill badge after 4 seconds
+    LaunchedEffect(dvdBannerTick) {
+        if (dvdBannerTick > 0) {
+            showDvdModeBanner = true
+            delay(4_000L)
+            showDvdModeBanner = false
+        }
+    }
+
     // Manage focus smoothly between player root and HUD play/pause button
-    LaunchedEffect(showHud, showEpisodeDrawer, showAudioDialog, showSubtitleDialog) {
-        if (!showEpisodeDrawer && !showAudioDialog && !showSubtitleDialog) {
+    LaunchedEffect(showHud, showEpisodeDrawer, showDiscTitlesDrawer, showAudioDialog, showSubtitleDialog) {
+        if (!showEpisodeDrawer && !showDiscTitlesDrawer && !showAudioDialog && !showSubtitleDialog) {
             delay(40L)
             if (showHud) {
                 runCatching { playPauseFocusRequester.requestFocus() }
@@ -658,7 +795,16 @@ fun VlcPlayerScreen(
         when {
             showAudioDialog -> showAudioDialog = false
             showSubtitleDialog -> showSubtitleDialog = false
+            showDiscTitlesDrawer -> showDiscTitlesDrawer = false
             showEpisodeDrawer -> showEpisodeDrawer = false
+            currentEpisode.isIso && !showHud -> {
+                showHud = true
+                hudInteractionTick += 1
+            }
+            currentEpisode.isIso && showHud -> {
+                saveProgress(force = true)
+                onClose()
+            }
             showHud -> showHud = false
             else -> {
                 saveProgress(force = true)
@@ -675,9 +821,43 @@ fun VlcPlayerScreen(
             .focusable()
             .onPreviewKeyEvent { keyEvent ->
                 if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                if (showEpisodeDrawer || showAudioDialog || showSubtitleDialog) return@onPreviewKeyEvent false
+                if (showEpisodeDrawer || showDiscTitlesDrawer || showAudioDialog || showSubtitleDialog) {
+                    return@onPreviewKeyEvent false
+                }
 
                 val code = keyEvent.nativeKeyEvent.keyCode
+
+                if (currentEpisode.isIso && code == KeyEvent.KEYCODE_MENU) {
+                    navigateToRootMenu()
+                    return@onPreviewKeyEvent true
+                }
+
+                // Dual-mode remote routing for DVD ISOs: send D-pad directly to libdvdnav when HUD is hidden
+                if (currentEpisode.isIso && isDvdMenuMode && !showHud) {
+                    when (code) {
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            sendDvdNav(MediaPlayer.Navigate.Up)
+                            return@onPreviewKeyEvent true
+                        }
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            sendDvdNav(MediaPlayer.Navigate.Down)
+                            return@onPreviewKeyEvent true
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            sendDvdNav(MediaPlayer.Navigate.Left)
+                            return@onPreviewKeyEvent true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            sendDvdNav(MediaPlayer.Navigate.Right)
+                            return@onPreviewKeyEvent true
+                        }
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                            sendDvdNav(MediaPlayer.Navigate.Activate)
+                            return@onPreviewKeyEvent true
+                        }
+                    }
+                }
+
                 when (code) {
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_SPACE -> {
                         togglePlayPause()
@@ -770,6 +950,46 @@ fun VlcPlayerScreen(
                 update = {},
                 modifier = Modifier.fillMaxSize()
             )
+        }
+
+        // Transparent tap layer (does not steal D-pad focus) so touchscreens/mice can toggle Player HUD
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(currentEpisode.isIso) {
+                    detectTapGestures {
+                        showHud = !showHud
+                        hudInteractionTick += 1
+                    }
+                }
+        )
+
+        AnimatedVisibility(
+            visible = currentEpisode.isIso && showDvdModeBanner && !showHud,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 24.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .border(1.dp, Color(0xFFD97706).copy(alpha = 0.7f), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = if (isDvdMenuMode) {
+                        "DVD Menu Mode • Press BACK for Player HUD"
+                    } else {
+                        "Seek / Controls Mode • Press MENU for DVD Menu"
+                    },
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
 
         if (isLoading && errorMessage == null) {
@@ -874,6 +1094,45 @@ fun VlcPlayerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        if (currentEpisode.isIso) {
+                            PlayerPillButton(
+                                label = if (isDvdMenuMode) "DVD Menu D-Pad" else "Seek / Controls",
+                                icon = Icons.Default.Gamepad,
+                                isPrimary = isDvdMenuMode
+                            ) {
+                                if (isDvdMenuMode) {
+                                    isDvdMenuMode = false
+                                    showDvdModeBanner = true
+                                    dvdBannerTick += 1
+                                    hudInteractionTick += 1
+                                } else {
+                                    isDvdMenuMode = true
+                                    showDvdRemotePad = false
+                                    showHud = false
+                                    showDvdModeBanner = true
+                                    dvdBannerTick += 1
+                                }
+                            }
+
+                            PlayerPillButton(
+                                label = "Remote",
+                                icon = Icons.Default.KeyboardArrowUp,
+                                isPrimary = showDvdRemotePad
+                            ) {
+                                showDvdRemotePad = !showDvdRemotePad
+                                hudInteractionTick += 1
+                            }
+
+                            PlayerPillButton(
+                                label = if (dvdTitles.isNotEmpty()) "Disc Titles (${dvdTitles.size})" else "Disc Titles",
+                                icon = Icons.Default.Album
+                            ) {
+                                refreshDiscStructure()
+                                selectedDrawerTitleIndex = currentTitleIndex
+                                showDiscTitlesDrawer = true
+                            }
+                        }
+
                         if (activeEngine == DriveVideoEngine.VLC) {
                             AudioSyncControl(
                                 delayMs = audioDelayMs,
@@ -883,12 +1142,14 @@ fun VlcPlayerScreen(
                             )
                         }
 
-                        PlayerPillButton(
-                            label = "Engine: ${activeEngine.label}",
-                            icon = Icons.Default.SwapHoriz,
-                            isPrimary = activeEngine == DriveVideoEngine.EXOPLAYER
-                        ) {
-                            toggleEngine()
+                        if (!currentEpisode.isIso) {
+                            PlayerPillButton(
+                                label = "Engine: ${activeEngine.label}",
+                                icon = Icons.Default.SwapHoriz,
+                                isPrimary = activeEngine == DriveVideoEngine.EXOPLAYER
+                            ) {
+                                toggleEngine()
+                            }
                         }
 
                         if (queue.size > 1) {
@@ -900,6 +1161,21 @@ fun VlcPlayerScreen(
                             }
                         }
                     }
+                }
+
+                // Optional translucent On-Screen DVD Remote Pad for touch / mouse / remote fallback
+                if (currentEpisode.isIso && showDvdRemotePad) {
+                    DvdRemotePadOverlay(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 12.dp),
+                        onUp = { sendDvdNav(MediaPlayer.Navigate.Up) },
+                        onDown = { sendDvdNav(MediaPlayer.Navigate.Down) },
+                        onLeft = { sendDvdNav(MediaPlayer.Navigate.Left) },
+                        onRight = { sendDvdNav(MediaPlayer.Navigate.Right) },
+                        onOk = { sendDvdNav(MediaPlayer.Navigate.Activate) },
+                        onMenu = { navigateToRootMenu() }
+                    )
                 }
 
                 // Bottom Bar (Progress + D-Pad Controls)
@@ -1033,6 +1309,93 @@ fun VlcPlayerScreen(
             }
         }
 
+        // Disc Titles & Chapters Drawer (DVD ISO)
+        if (showDiscTitlesDrawer) {
+            TrackOrEpisodeModal(
+                title = "Disc Titles",
+                onDismiss = { showDiscTitlesDrawer = false }
+            ) {
+                if (dvdTitles.isEmpty()) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "No DVD titles reported yet. Use the DVD Menu or wait for disc playback to initialize.",
+                            color = Color(0xFF9CA3AF),
+                            fontSize = 14.sp
+                        )
+                    }
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item(key = "root-menu-btn") {
+                            ModalOptionRow(
+                                title = "Root DVD Menu",
+                                subtitle = "Return to interactive disc menu",
+                                selected = false,
+                                onClick = { navigateToRootMenu() }
+                            )
+                        }
+                        items(dvdTitles, key = { "title-${it.index}" }) { titleOpt ->
+                            val isActive = titleOpt.index == currentTitleIndex
+                            val sub = buildString {
+                                if (titleOpt.isMenu) append("Menu")
+                                if (titleOpt.durationMs > 0L) {
+                                    if (isNotEmpty()) append(" • ")
+                                    append(formatDuration(titleOpt.durationMs / 1000.0))
+                                }
+                            }.ifEmpty { null }
+                            ModalOptionRow(
+                                title = titleOpt.name,
+                                subtitle = sub,
+                                selected = isActive,
+                                onClick = {
+                                    runCatching { mediaPlayer.title = titleOpt.index }
+                                    currentTitleIndex = titleOpt.index
+                                    selectedDrawerTitleIndex = titleOpt.index
+                                    isDvdMenuMode = titleOpt.isMenu
+                                    showDiscTitlesDrawer = false
+                                    showHud = false
+                                    showDvdModeBanner = true
+                                    dvdBannerTick += 1
+                                    refreshDiscStructure(titleOverride = titleOpt.index)
+                                }
+                            )
+                        }
+                        if (dvdChapters.size > 1) {
+                            item(key = "chapters-header") {
+                                Text(
+                                    text = "Chapters (Title ${if (selectedDrawerTitleIndex >= 0) selectedDrawerTitleIndex else currentTitleIndex})",
+                                    color = Color(0xFF93C5FD),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                                )
+                            }
+                            items(dvdChapters, key = { "chapter-${it.index}" }) { chapter ->
+                                val sub = if (chapter.timeOffsetMs >= 0L) {
+                                    formatDuration(chapter.timeOffsetMs / 1000.0)
+                                } else null
+                                ModalOptionRow(
+                                    title = chapter.name,
+                                    subtitle = sub,
+                                    selected = chapter.index == currentChapterIndex,
+                                    onClick = {
+                                        if (selectedDrawerTitleIndex >= 0 && selectedDrawerTitleIndex != currentTitleIndex) {
+                                            runCatching { mediaPlayer.title = selectedDrawerTitleIndex }
+                                            currentTitleIndex = selectedDrawerTitleIndex
+                                        }
+                                        runCatching { mediaPlayer.chapter = chapter.index }
+                                        currentChapterIndex = chapter.index
+                                        isDvdMenuMode = false
+                                        showDiscTitlesDrawer = false
+                                        showHud = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Episode Switcher Overlay
         if (showEpisodeDrawer) {
             TrackOrEpisodeModal(
@@ -1116,6 +1479,60 @@ fun VlcPlayerScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DvdRemotePadOverlay(
+    modifier: Modifier = Modifier,
+    onUp: () -> Unit,
+    onDown: () -> Unit,
+    onLeft: () -> Unit,
+    onRight: () -> Unit,
+    onOk: () -> Unit,
+    onMenu: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color(0xBB10121B))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(18.dp))
+            .padding(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("DVD Remote", color = Color(0xFF93C5FD), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+        PlayerIconButton(
+            icon = Icons.Default.KeyboardArrowUp,
+            contentDescription = "DVD Up",
+            sizeDp = 42,
+            onClick = onUp
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PlayerIconButton(
+                icon = Icons.Default.KeyboardArrowLeft,
+                contentDescription = "DVD Left",
+                sizeDp = 42,
+                onClick = onLeft
+            )
+            PlayerPillButton(label = "OK", isPrimary = true, onClick = onOk)
+            PlayerIconButton(
+                icon = Icons.Default.KeyboardArrowRight,
+                contentDescription = "DVD Right",
+                sizeDp = 42,
+                onClick = onRight
+            )
+        }
+        PlayerIconButton(
+            icon = Icons.Default.KeyboardArrowDown,
+            contentDescription = "DVD Down",
+            sizeDp = 42,
+            onClick = onDown
+        )
+        PlayerPillButton(label = "Root Menu", icon = Icons.Default.Home, onClick = onMenu)
     }
 }
 

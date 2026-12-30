@@ -129,6 +129,8 @@ data class MediaItem(
     val id: String get() = file.id
     val showTitle: String get() = metadata?.title ?: parsed.title
     val episodeCode: String? get() = parsed.episodeCode
+    val discLabel: String? get() = parsed.discLabel
+    val isIso: Boolean get() = file.isIso
     val episodeTitle: String? get() = metadata?.episodeTitle
     val overview: String? get() = metadata?.overview
     val stillUrl: String? get() = metadata?.stillUrl ?: file.thumbnailLink
@@ -144,6 +146,8 @@ data class ShowGroup(
     val posterUrl: String? get() = items.firstNotNullOfOrNull { it.posterUrl }
     val seasons: List<Int> get() = items.mapNotNull { it.parsed.season }.distinct().sorted()
     val isSeries: Boolean get() = items.size > 1 || items.any { it.parsed.isEpisode }
+    val hasIso: Boolean get() = items.any { it.isIso }
+    val allIso: Boolean get() = items.isNotEmpty() && items.all { it.isIso }
 }
 
 data class ActiveTvPlayback(
@@ -283,15 +287,18 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
 
     private fun toPlayerEpisode(item: MediaItem): PlayerEpisode {
         val code = item.episodeCode
+        val disc = item.discLabel
         val epTitle = item.episodeTitle
         val displayTitle = when {
             code != null && !epTitle.isNullOrBlank() && epTitle != code -> "${item.showTitle} • $code $epTitle"
             code != null -> "${item.showTitle} • $code"
+            disc != null -> "${item.showTitle} • $disc"
             else -> item.showTitle
         }
         val shortTitle = when {
             code != null && !epTitle.isNullOrBlank() && epTitle != code -> "$code • $epTitle"
             code != null -> code
+            disc != null -> if (item.isIso) "$disc (DVD ISO)" else disc
             else -> item.file.name
         }
         return PlayerEpisode(
@@ -299,8 +306,9 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
             title = displayTitle,
             shortTitle = shortTitle,
             subtitle = item.file.formattedSize,
-            episodeCode = code,
-            stillUrl = item.stillUrl
+            episodeCode = code ?: disc,
+            stillUrl = item.stillUrl,
+            isIso = item.isIso
         )
     }
 }
@@ -1250,14 +1258,26 @@ private fun ContinueWatchingTvCard(
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                item.episodeCode?.let { code ->
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color.Black.copy(alpha = 0.72f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
-                    ) {
-                        Text(code, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (item.isIso) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0xFFD97706))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text("DVD ISO", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    (item.episodeCode ?: item.discLabel)?.let { badge ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color.Black.copy(alpha = 0.72f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(badge, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
 
@@ -1342,7 +1362,26 @@ private fun ShowTvCard(
                 )
             }
 
+            if (group.hasIso) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFFD97706))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                ) {
+                    Text(
+                        text = "DVD ISO",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
             if (group.isSeries) {
+                val unit = if (group.allIso) (if (group.items.size == 1) "disc" else "discs") else "ep"
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -1352,7 +1391,7 @@ private fun ShowTvCard(
                         .padding(horizontal = 8.dp, vertical = 3.dp)
                 ) {
                     Text(
-                        text = "${group.items.size} ep",
+                        text = "${group.items.size} $unit",
                         color = Color.White,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold
@@ -1382,10 +1421,13 @@ private fun TvShowDetailScreen(
     onPlay: (MediaItem) -> Unit,
     onOpenCoverFinder: () -> Unit
 ) {
+    val showSeasonPicker = remember(group) {
+        group.seasons.size > 1 && group.items.all { it.parsed.season != null }
+    }
     var selectedSeason by remember(group.id) { mutableStateOf(group.seasons.firstOrNull()) }
-    val filteredItems = remember(group, selectedSeason) {
+    val filteredItems = remember(group, selectedSeason, showSeasonPicker) {
         val season = selectedSeason
-        if (season == null || group.seasons.isEmpty()) group.items
+        if (!showSeasonPicker || season == null) group.items
         else group.items.filter { it.parsed.season == season }
     }
 
@@ -1430,7 +1472,7 @@ private fun TvShowDetailScreen(
             )
         }
 
-        if (group.seasons.size > 1) {
+        if (showSeasonPicker) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 36.dp, vertical = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1525,7 +1567,17 @@ private fun EpisodeTvRow(
 
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                item.episodeCode?.let { code ->
+                if (item.isIso) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xFFD97706))
+                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                    ) {
+                        Text("DVD ISO", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                (item.episodeCode ?: item.discLabel)?.let { code ->
                     Text(code, color = Color(0xFF60A5FA), fontSize = 13.sp, fontWeight = FontWeight.Bold)
                 }
                 item.file.formattedSize?.let { size ->
@@ -1533,6 +1585,7 @@ private fun EpisodeTvRow(
                 }
             }
             val title = item.episodeTitle?.takeIf { it.isNotBlank() && it != item.episodeCode }
+                ?: item.discLabel?.let { "${item.showTitle} • $it" }
                 ?: item.file.name
             Text(
                 text = title,

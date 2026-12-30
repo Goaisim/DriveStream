@@ -6,13 +6,22 @@ struct ParsedMediaInfo: Hashable {
     let episode: Int?
     let year: Int?
     let isMovie: Bool
+    let discLabel: String?
 
-    init(title: String, season: Int?, episode: Int?, year: Int? = nil, isMovie: Bool = false) {
+    init(
+        title: String,
+        season: Int?,
+        episode: Int?,
+        year: Int? = nil,
+        isMovie: Bool = false,
+        discLabel: String? = nil
+    ) {
         self.title = title
         self.season = season
         self.episode = episode
         self.year = year
         self.isMovie = isMovie
+        self.discLabel = discLabel
     }
 
     var isEpisode: Bool {
@@ -196,6 +205,11 @@ final class TMDBService {
             }
         }
 
+        if (lastComponent as NSString).pathExtension.lowercased() == "iso",
+           let discParsed = parseIsoDiscFilename(baseName: baseName, validFolderHint: validFolderHint) {
+            return discParsed
+        }
+
         let extracted = extractReleaseYear(baseName)
         var cleaned = cleanTitle(extracted.titleWithoutYear)
         if cleaned.isEmpty {
@@ -204,7 +218,7 @@ final class TMDBService {
         if isSeasonFolderName(cleaned) {
             cleaned = ""
         }
-        let resolved = cleaned.isEmpty ? (validFolderHint ?? baseName) : cleaned
+        let resolved = cleaned.isEmpty ? (validFolderHint ?? baseName) : normalizedDisplayCase(cleaned)
         return ParsedMediaInfo(
             title: resolved,
             season: nil,
@@ -212,6 +226,82 @@ final class TMDBService {
             year: extracted.year,
             isMovie: true
         )
+    }
+
+    private func parseIsoDiscFilename(baseName: String, validFolderHint: String?) -> ParsedMediaInfo? {
+        let spaced = baseName
+            .replacingOccurrences(of: ".", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+
+        let discSpecs: [(pattern: String, kind: String)] = [
+            (#"(?i)(?<![A-Za-z0-9])(?:Season|S)\s*(\d{1,2})[\s\-–—]*(?:Disc|Disk|D)\s*(\d{1,2})(?![A-Za-z0-9])"#, "season_disc"),
+            (#"(?i)(?<![A-Za-z0-9])Vol(?:ume)?\s*(\d{1,2})[\s\-–—]*(?:Disc|Disk|D)\s*(\d{1,2})(?![A-Za-z0-9])"#, "vol_disc"),
+            (#"(?i)(?<![A-Za-z0-9])(?:Disc|Disk)\s*(\d{1,2})(?![A-Za-z0-9])"#, "disc"),
+            (#"(?i)(?<![A-Za-z0-9])(?:Season|S)\s*(\d{1,2})(?![A-Za-z0-9])"#, "season"),
+            (#"(?i)(?<![A-Za-z0-9])Vol(?:ume)?\s*(\d{1,2})(?![A-Za-z0-9])"#, "vol")
+        ]
+
+        for spec in discSpecs {
+            guard let regex = try? NSRegularExpression(pattern: spec.pattern),
+                  let match = regex.firstMatch(in: spaced, range: NSRange(spaced.startIndex..., in: spaced)),
+                  let fullRange = Range(match.range(at: 0), in: spaced),
+                  let firstRange = Range(match.range(at: 1), in: spaced),
+                  let firstNum = Int(spaced[firstRange]) else {
+                continue
+            }
+
+            let secondNum: Int? = (match.numberOfRanges >= 3)
+                ? Range(match.range(at: 2), in: spaced).flatMap { Int(spaced[$0]) }
+                : nil
+
+            let season: Int?
+            let discLabel: String
+            switch spec.kind {
+            case "season_disc":
+                season = firstNum
+                discLabel = secondNum.map { "Season \(firstNum) • Disc \($0)" } ?? "Season \(firstNum)"
+            case "vol_disc":
+                season = nil
+                discLabel = secondNum.map { "Vol \(firstNum) • Disc \($0)" } ?? "Vol \(firstNum)"
+            case "disc":
+                season = nil
+                discLabel = "Disc \(firstNum)"
+            case "season":
+                season = firstNum
+                discLabel = "Season \(firstNum)"
+            default:
+                season = nil
+                discLabel = "Vol \(firstNum)"
+            }
+
+            let rawPrefix = String(spaced[..<fullRange.lowerBound])
+            var cleanedTitle = cleanTitle(rawPrefix)
+            if isSeasonFolderName(cleanedTitle) {
+                cleanedTitle = ""
+            }
+            if cleanedTitle.isEmpty, let validFolderHint, !validFolderHint.isEmpty {
+                cleanedTitle = validFolderHint
+            }
+            if cleanedTitle.isEmpty {
+                cleanedTitle = cleanTitle(spaced)
+            }
+            return ParsedMediaInfo(
+                title: normalizedDisplayCase(cleanedTitle),
+                season: season,
+                episode: nil,
+                year: extractReleaseYear(rawPrefix).year,
+                isMovie: false,
+                discLabel: discLabel
+            )
+        }
+        return nil
+    }
+
+    private func normalizedDisplayCase(_ text: String) -> String {
+        guard text.count > 4, text == text.uppercased(), text.contains(where: { $0.isLetter }) else {
+            return text
+        }
+        return text.lowercased().localizedCapitalized
     }
 
     func isSeasonOnlyTitle(_ title: String) -> Bool {

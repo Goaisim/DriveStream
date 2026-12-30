@@ -12,6 +12,7 @@ struct PlayerEpisode: Identifiable, Hashable {
     let episodeCode: String?
     let stillURL: URL?
     let prefersVLC: Bool
+    var isIso: Bool = false
 }
 
 struct PlaybackProgress: Codable, Hashable {
@@ -190,6 +191,20 @@ private struct VLCTrackOption: Identifiable, Hashable {
     let name: String
 }
 
+private struct VLCTitleItem: Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let durationMs: Int64
+    let isMenu: Bool
+}
+
+private struct VLCChapterItem: Identifiable, Hashable {
+    let id: Int
+    let name: String
+    let timeOffsetMs: Int64
+    let durationMs: Int64
+}
+
 @MainActor
 private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     let player = VLCMediaPlayer()
@@ -208,11 +223,23 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     @Published var vlcStateString = "Initializing…"
     @Published var errorMessage: String?
 
+    @Published var isScanningIso = false
+    @Published var isoTitles: [IsoTitleSet] = []
+    @Published var selectedIsoTitleVts: Int?
+    @Published var vlcTitles: [VLCTitleItem] = []
+    @Published var vlcChapters: [VLCChapterItem] = []
+    @Published var currentVlcTitleIndex: Int = -1
+    @Published var currentVlcChapterIndex: Int = -1
+    @Published var shouldAutoOpenDiscDrawer = false
+
     private var didStartPlayback = false
     private var didAttemptResume = false
     private var didApplyInitialSubtitleSetting = false
     private var userToggledSubtitles = false
     private var didStop = false
+    private var didTriggerIsoVobFallback = false
+    private var pendingDirectIsoError = false
+    private var isoScanTask: Task<Void, Never>?
     private var lastSavedAt: Date = .distantPast
     private var seekIgnoreUntil: Date = .distantPast
 
@@ -269,10 +296,29 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
 
         vlcStateString = "Starting proxy :8765…"
         let port = await LocalStreamProxy.shared.ensureReady()
-        guard let proxyURL = LocalStreamProxy.shared.streamURL(for: currentEpisode.id, port: port) else {
+        guard let proxyURL = LocalStreamProxy.shared.streamURL(
+            for: currentEpisode.id,
+            isIso: currentEpisode.isIso,
+            port: port
+        ) else {
             isLoading = false
             errorMessage = "Could not construct stream URL."
             return
+        }
+
+        if currentEpisode.isIso {
+            let fileId = currentEpisode.id
+            isoScanTask?.cancel()
+            isScanningIso = true
+            isoTitles = []
+            selectedIsoTitleVts = nil
+            vlcTitles = []
+            vlcChapters = []
+            didTriggerIsoVobFallback = false
+            pendingDirectIsoError = false
+            isoScanTask = Task { [weak self] in
+                await self?.scanIsoStructure(fileId: fileId, port: port)
+            }
         }
 
         let media = VLCMedia(url: proxyURL)
@@ -280,8 +326,143 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         player.drawable = videoSurfaceView
         player.delegate = self
         player.media = media
-        vlcStateString = "Opening stream…"
+        vlcStateString = currentEpisode.isIso ? "Opening DVD ISO…" : "Opening stream…"
         player.play()
+    }
+
+    private func scanIsoStructure(fileId: String, port: Int) async {
+        do {
+            let found = try await LocalStreamProxy.shared.scanIsoTitles(fileId: fileId)
+            guard !Task.isCancelled, !didStop, currentEpisode.id == fileId else { return }
+            isScanningIso = false
+            isoTitles = found
+            refreshVlcDiscInfo()
+
+            if player.numberOfTitles > 0 {
+                return
+            }
+
+            // Official prebuilt MobileVLCKit 3.6.0 lacks libdvdread/libdvdnav; fall back to virtual VOB streaming.
+            if let first = found.first, !didTriggerIsoVobFallback, selectedIsoTitleVts == nil {
+                playVirtualVobTitle(first, port: port, openDrawer: true)
+            } else if pendingDirectIsoError {
+                isLoading = false
+                errorMessage = "Could not open DVD ISO or locate VIDEO_TS title VOBs."
+            }
+        } catch {
+            guard !Task.isCancelled, !didStop, currentEpisode.id == fileId else { return }
+            isScanningIso = false
+            if pendingDirectIsoError {
+                isLoading = false
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func playVirtualVobTitle(_ title: IsoTitleSet, port: Int = Int(LocalStreamProxy.port), openDrawer: Bool = false) {
+        guard let vobURL = LocalStreamProxy.shared.virtualVobURL(
+            for: currentEpisode.id,
+            vtsNumber: title.vtsNumber,
+            port: port
+        ) else {
+            errorMessage = "Could not construct virtual VOB stream URL."
+            return
+        }
+
+        didTriggerIsoVobFallback = true
+        pendingDirectIsoError = false
+        selectedIsoTitleVts = title.vtsNumber
+        isLoading = true
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+        audioTracks = []
+        subtitleTracks = []
+        currentAudioTrackIndex = -1
+        currentSubtitleTrackIndex = -1
+        didAttemptResume = false
+        didApplyInitialSubtitleSetting = false
+        userToggledSubtitles = false
+        errorMessage = nil
+        seekIgnoreUntil = .distantPast
+        vlcStateString = "Opening DVD \(title.displayName)…"
+
+        player.delegate = nil
+        player.stop()
+        let media = VLCMedia(url: vobURL)
+        media.addOptions(["network-caching": 1500])
+        player.drawable = videoSurfaceView
+        player.delegate = self
+        player.media = media
+        player.play()
+
+        if openDrawer {
+            shouldAutoOpenDiscDrawer = true
+        }
+    }
+
+    func performDvdNav(_ action: VLCMediaPlaybackNavigationAction) {
+        player.performNavigationAction(action)
+    }
+
+    func openDvdRootMenu() {
+        if player.numberOfTitles > 0 {
+            let menuIdx = vlcTitles.first(where: \.isMenu)?.id ?? 0
+            player.currentTitleIndex = Int32(menuIdx)
+            refreshVlcDiscInfo()
+        } else {
+            shouldAutoOpenDiscDrawer = true
+        }
+    }
+
+    func selectVlcTitle(_ index: Int) {
+        player.currentTitleIndex = Int32(index)
+        refreshVlcDiscInfo()
+    }
+
+    func selectVlcChapter(_ index: Int) {
+        player.currentChapterIndex = Int32(index)
+        refreshVlcDiscInfo()
+    }
+
+    func refreshVlcDiscInfo() {
+        guard currentEpisode.isIso else { return }
+        let titleCount = Int(player.numberOfTitles)
+        guard titleCount > 0 else {
+            vlcTitles = []
+            vlcChapters = []
+            currentVlcTitleIndex = -1
+            currentVlcChapterIndex = -1
+            return
+        }
+
+        let rawTitles = (player.titleDescriptions as? [[AnyHashable: Any]]) ?? []
+        vlcTitles = rawTitles.enumerated().map { idx, dict in
+            let isMenu = (dict[VLCTitleDescriptionIsMenu] as? NSNumber)?.boolValue ?? false
+            let durMs = (dict[VLCTitleDescriptionDuration] as? NSNumber)?.int64Value ?? 0
+            let rawName = (dict[VLCTitleDescriptionName] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let name = rawName.isEmpty
+                ? (isMenu ? "Menu \(idx)" : String(format: "Title %02d", idx))
+                : rawName
+            return VLCTitleItem(id: idx, name: name, durationMs: durMs, isMenu: isMenu)
+        }
+
+        let curTitle = Int(player.currentTitleIndex)
+        currentVlcTitleIndex = (curTitle >= 0 && curTitle < titleCount) ? curTitle : -1
+        currentVlcChapterIndex = Int(player.currentChapterIndex)
+
+        if currentVlcTitleIndex >= 0 {
+            let rawChapters = (player.chapterDescriptionsOfTitle(Int32(currentVlcTitleIndex)) as? [[AnyHashable: Any]]) ?? []
+            vlcChapters = rawChapters.enumerated().map { idx, dict in
+                let rawName = (dict[VLCChapterDescriptionName] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let name = rawName.isEmpty ? String(format: "Chapter %02d", idx + 1) : rawName
+                let offset = (dict[VLCChapterDescriptionTimeOffset] as? NSNumber)?.int64Value ?? 0
+                let dur = (dict[VLCChapterDescriptionDuration] as? NSNumber)?.int64Value ?? 0
+                return VLCChapterItem(id: idx, name: name, timeOffsetMs: offset, durationMs: dur)
+            }
+        } else {
+            vlcChapters = []
+        }
     }
 
     func switchToPreviousEpisode() {
@@ -298,6 +479,9 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         guard episode.id != currentEpisode.id else { return }
 
         saveProgress(force: true)
+        isoScanTask?.cancel()
+        isoScanTask = nil
+        LocalStreamProxy.shared.clearCache()
         player.delegate = nil
         player.stop()
 
@@ -306,6 +490,15 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         didAttemptResume = false
         didApplyInitialSubtitleSetting = false
         userToggledSubtitles = false
+        didTriggerIsoVobFallback = false
+        pendingDirectIsoError = false
+        isScanningIso = false
+        isoTitles = []
+        selectedIsoTitleVts = nil
+        vlcTitles = []
+        vlcChapters = []
+        currentVlcTitleIndex = -1
+        currentVlcChapterIndex = -1
         isLoading = true
         isPlaying = false
         currentTime = 0
@@ -378,7 +571,8 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         let sIndexes = player.videoSubTitlesIndexes.compactMap { ($0 as? NSNumber)?.int32Value }
         subtitleTracks = zip(sIndexes, sNames).map { VLCTrackOption(id: $0.0, name: $0.1) }
 
-        if !userToggledSubtitles {
+        let keepMenuSpu = currentEpisode.isIso && selectedIsoTitleVts == nil
+        if !userToggledSubtitles && !keepMenuSpu {
             if player.currentVideoSubTitleIndex != -1 {
                 player.currentVideoSubTitleIndex = -1
             }
@@ -391,15 +585,19 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     func stopAndSave() {
         guard !didStop else { return }
         didStop = true
+        isoScanTask?.cancel()
+        isoScanTask = nil
         saveProgress(force: true)
         SyncManager.shared.scheduleSyncAfterChange()
         player.delegate = nil
         player.stop()
         player.drawable = nil
+        LocalStreamProxy.shared.clearCache()
     }
 
     private func applyInitialSubtitleOffIfNeeded() {
-        guard !didApplyInitialSubtitleSetting, !userToggledSubtitles else { return }
+        let keepMenuSpu = currentEpisode.isIso && selectedIsoTitleVts == nil
+        guard !didApplyInitialSubtitleSetting, !userToggledSubtitles, !keepMenuSpu else { return }
         didApplyInitialSubtitleSetting = true
         player.currentVideoSubTitleIndex = -1
         currentSubtitleTrackIndex = -1
@@ -418,7 +616,7 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     }
 
     private func attemptResumeIfNeeded() {
-        guard !didAttemptResume, duration > 0 else { return }
+        guard !didAttemptResume, !currentEpisode.isIso, duration > 0 else { return }
         didAttemptResume = true
         if let saved = PlaybackStore.shared.progress(for: currentEpisode.id),
            saved.position > 1,
@@ -464,14 +662,27 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
                 self.applyInitialSubtitleOffIfNeeded()
                 self.syncTimeState()
                 self.refreshTracks()
+                self.refreshVlcDiscInfo()
                 self.attemptResumeIfNeeded()
                 if state == .paused {
                     self.saveProgress(force: true)
                     SyncManager.shared.scheduleSyncAfterChange()
                 }
             } else if state == .error {
-                self.isLoading = false
-                self.errorMessage = "MobileVLCKit could not open stream (\(LocalStreamProxy.shared.lastStatus))."
+                if self.currentEpisode.isIso && !self.didTriggerIsoVobFallback && self.selectedIsoTitleVts == nil {
+                    if self.isScanningIso {
+                        self.pendingDirectIsoError = true
+                        self.vlcStateString = "Scanning DVD VIDEO_TS titles…"
+                    } else if let first = self.isoTitles.first {
+                        self.playVirtualVobTitle(first, openDrawer: true)
+                    } else {
+                        self.isLoading = false
+                        self.errorMessage = "MobileVLCKit could not open DVD ISO (\(LocalStreamProxy.shared.lastStatus))."
+                    }
+                } else {
+                    self.isLoading = false
+                    self.errorMessage = "MobileVLCKit could not open stream (\(LocalStreamProxy.shared.lastStatus))."
+                }
             } else if state == .ended {
                 self.isLoading = false
                 self.saveProgress(force: true)
@@ -491,6 +702,9 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
             }
             if self.audioTracks.isEmpty || self.subtitleTracks.isEmpty {
                 self.refreshTracks()
+            }
+            if self.currentEpisode.isIso && self.vlcTitles.isEmpty {
+                self.refreshVlcDiscInfo()
             }
             self.attemptResumeIfNeeded()
             self.saveProgress(force: false)
@@ -519,6 +733,8 @@ private struct VLCPlayerContainerView: View {
     @State private var scrubPosition: TimeInterval = 0
     @State private var isLandscape = false
     @State private var showEpisodeDrawer = false
+    @State private var showDiscTitlesDrawer = false
+    @State private var showDvdRemote = false
     @State private var showSubtitleDialog = false
     @State private var doubleTapFeedback: String?
     @State private var hideTask: Task<Void, Never>?
@@ -612,6 +828,16 @@ private struct VLCPlayerContainerView: View {
                     .transition(.opacity)
             }
 
+            if viewModel.currentEpisode.isIso && showDvdRemote {
+                dvdRemoteOverlay
+                    .transition(.scale.combined(with: .opacity))
+            }
+
+            if showDiscTitlesDrawer {
+                discTitlesDrawerOverlay
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+
             if showEpisodeDrawer {
                 episodeDrawerOverlay
                     .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -638,6 +864,30 @@ private struct VLCPlayerContainerView: View {
                 cancelAutoHide()
             } else {
                 scheduleAutoHide()
+            }
+        }
+        .onChange(of: showDiscTitlesDrawer) { _, isOpen in
+            if isOpen {
+                viewModel.refreshVlcDiscInfo()
+                cancelAutoHide()
+            } else {
+                scheduleAutoHide()
+            }
+        }
+        .onChange(of: showDvdRemote) { _, isOpen in
+            if isOpen {
+                cancelAutoHide()
+            } else {
+                scheduleAutoHide()
+            }
+        }
+        .onChange(of: viewModel.shouldAutoOpenDiscDrawer) { _, shouldOpen in
+            if shouldOpen {
+                viewModel.shouldAutoOpenDiscDrawer = false
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    showDiscTitlesDrawer = true
+                    showControls = true
+                }
             }
         }
         .onChange(of: showSubtitleDialog) { _, isOpen in
@@ -677,6 +927,36 @@ private struct VLCPlayerContainerView: View {
                     .lineLimit(1)
 
                 Spacer()
+
+                if viewModel.currentEpisode.isIso {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showDvdRemote.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.white)
+                            .padding(10)
+                            .background(showDvdRemote ? Color.orange : Color.black.opacity(0.55))
+                            .clipShape(Circle())
+                    }
+                    .accessibilityLabel("DVD Remote")
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            showDiscTitlesDrawer.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "opticaldisc")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.white)
+                            .padding(10)
+                            .background(showDiscTitlesDrawer ? Color.orange : Color.black.opacity(0.55))
+                            .clipShape(Circle())
+                    }
+                    .accessibilityLabel("Disc Titles")
+                }
 
                 if viewModel.episodes.count > 1 {
                     Button {
@@ -888,6 +1168,300 @@ private struct VLCPlayerContainerView: View {
         )
     }
 
+    private var dvdRemoteOverlay: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                VStack(spacing: 10) {
+                    HStack {
+                        Text("DVD Remote")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.orange)
+                        Spacer()
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                showDvdRemote = false
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(Color.gray)
+                        }
+                    }
+
+                    Button {
+                        viewModel.performDvdNav(.up)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.headline.bold())
+                            .foregroundStyle(Color.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.white.opacity(0.16))
+                            .clipShape(Circle())
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            viewModel.performDvdNav(.left)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.headline.bold())
+                                .foregroundStyle(Color.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color.white.opacity(0.16))
+                                .clipShape(Circle())
+                        }
+
+                        Button {
+                            viewModel.performDvdNav(.activate)
+                        } label: {
+                            Text("OK")
+                                .font(.subheadline.bold())
+                                .foregroundStyle(Color.white)
+                                .frame(width: 52, height: 52)
+                                .background(Color.orange)
+                                .clipShape(Circle())
+                        }
+
+                        Button {
+                            viewModel.performDvdNav(.right)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.headline.bold())
+                                .foregroundStyle(Color.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color.white.opacity(0.16))
+                                .clipShape(Circle())
+                        }
+                    }
+
+                    Button {
+                        viewModel.performDvdNav(.down)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.headline.bold())
+                            .foregroundStyle(Color.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.white.opacity(0.16))
+                            .clipShape(Circle())
+                    }
+
+                    Button {
+                        viewModel.openDvdRootMenu()
+                    } label: {
+                        Label("Menu", systemImage: "house.fill")
+                            .font(.caption.bold())
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(Color.white.opacity(0.18))
+                            .clipShape(Capsule())
+                    }
+                }
+                .padding(14)
+                .frame(width: 196)
+                .background(Color(red: 0.08, green: 0.08, blue: 0.12).opacity(0.88))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                )
+                .padding(.trailing, 18)
+            }
+            Spacer()
+        }
+    }
+
+    private var discTitlesDrawerOverlay: some View {
+        ZStack(alignment: .trailing) {
+            Color.black.opacity(0.45)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showDiscTitlesDrawer = false
+                    }
+                }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("Disc Titles")
+                        .font(.headline)
+                        .foregroundStyle(Color.white)
+                    Spacer()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showDiscTitlesDrawer = false
+                        }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color.gray)
+                    }
+                }
+                .padding(16)
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if viewModel.isScanningIso {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .tint(Color.white)
+                                Text("Scanning VIDEO_TS…")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.gray)
+                            }
+                            .padding(12)
+                        }
+
+                        if !viewModel.vlcTitles.isEmpty {
+                            Text("DVD Menu Titles")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.orange)
+                                .padding(.horizontal, 4)
+                                .padding(.top, 4)
+
+                            Button {
+                                viewModel.openDvdRootMenu()
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showDiscTitlesDrawer = false
+                                }
+                            } label: {
+                                HStack {
+                                    Image(systemName: "house.fill")
+                                        .foregroundStyle(Color.orange)
+                                    Text("Root DVD Menu")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(Color.white)
+                                    Spacer()
+                                }
+                                .padding(10)
+                                .background(Color.white.opacity(0.06))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+
+                            ForEach(viewModel.vlcTitles) { titleItem in
+                                let isCurrent = titleItem.id == viewModel.currentVlcTitleIndex
+                                Button {
+                                    viewModel.selectVlcTitle(titleItem.id)
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showDiscTitlesDrawer = false
+                                    }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: isCurrent ? "speaker.wave.2.fill" : "play.circle")
+                                            .foregroundStyle(isCurrent ? Color.orange : Color.gray)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(titleItem.name)
+                                                .font(.subheadline.weight(isCurrent ? .bold : .medium))
+                                                .foregroundStyle(Color.white)
+                                                .lineLimit(1)
+                                            let meta = titleItem.durationMs > 0
+                                                ? formatTimestamp(Double(titleItem.durationMs) / 1000.0)
+                                                : (titleItem.isMenu ? "Menu" : "")
+                                            if !meta.isEmpty {
+                                                Text(titleItem.isMenu && titleItem.durationMs > 0 ? "Menu • \(meta)" : meta)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(Color.gray)
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(10)
+                                    .background(isCurrent ? Color.orange.opacity(0.24) : Color.white.opacity(0.06))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                            }
+
+                            if viewModel.vlcChapters.count > 1 {
+                                Text("Chapters")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(Color.blue)
+                                    .padding(.horizontal, 4)
+                                    .padding(.top, 8)
+
+                                ForEach(viewModel.vlcChapters) { chap in
+                                    let isChap = chap.id == viewModel.currentVlcChapterIndex
+                                    Button {
+                                        viewModel.selectVlcChapter(chap.id)
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            showDiscTitlesDrawer = false
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text(chap.name)
+                                                .font(.caption.weight(isChap ? .bold : .medium))
+                                                .foregroundStyle(Color.white)
+                                            Spacer()
+                                            Text(formatTimestamp(Double(chap.timeOffsetMs) / 1000.0))
+                                                .font(.caption2.monospacedDigit())
+                                                .foregroundStyle(Color.gray)
+                                        }
+                                        .padding(10)
+                                        .background(isChap ? Color.blue.opacity(0.22) : Color.white.opacity(0.05))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    }
+                                }
+                            }
+                        }
+
+                        if !viewModel.isoTitles.isEmpty {
+                            Text("VIDEO_TS Titles (Direct VOB)")
+                                .font(.caption.bold())
+                                .foregroundStyle(Color.orange)
+                                .padding(.horizontal, 4)
+                                .padding(.top, viewModel.vlcTitles.isEmpty ? 4 : 10)
+
+                            ForEach(viewModel.isoTitles) { isoTitle in
+                                let isCurrent = viewModel.selectedIsoTitleVts == isoTitle.vtsNumber
+                                Button {
+                                    viewModel.playVirtualVobTitle(isoTitle)
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        showDiscTitlesDrawer = false
+                                    }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: isCurrent ? "opticaldisc.fill" : "play.circle")
+                                            .foregroundStyle(isCurrent ? Color.orange : Color.gray)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(isoTitle.displayName)
+                                                .font(.subheadline.weight(isCurrent ? .bold : .medium))
+                                                .foregroundStyle(Color.white)
+                                            Text("\(isoTitle.formattedSize) • \(isoTitle.segments.count) VOB part\(isoTitle.segments.count == 1 ? "" : "s")")
+                                                .font(.caption2)
+                                                .foregroundStyle(Color.gray)
+                                        }
+                                        Spacer()
+                                        if isCurrent {
+                                            Text("PLAYING")
+                                                .font(.caption2.bold())
+                                                .foregroundStyle(Color.orange)
+                                        }
+                                    }
+                                    .padding(10)
+                                    .background(isCurrent ? Color.orange.opacity(0.22) : Color.white.opacity(0.06))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                }
+                            }
+                        } else if !viewModel.isScanningIso && viewModel.vlcTitles.isEmpty {
+                            Text("No playable VIDEO_TS titles found inside this ISO.")
+                                .font(.caption)
+                                .foregroundStyle(Color.gray)
+                                .padding(12)
+                        }
+                    }
+                    .padding(12)
+                }
+            }
+            .frame(width: 320)
+            .background(Color(red: 0.08, green: 0.08, blue: 0.12).opacity(0.96))
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .padding(.vertical, 12)
+            .padding(.trailing, 12)
+        }
+    }
+
     private var episodeDrawerOverlay: some View {
         ZStack(alignment: .trailing) {
             Color.black.opacity(0.45)
@@ -1028,12 +1602,12 @@ private struct VLCPlayerContainerView: View {
 
     private func scheduleAutoHide() {
         cancelAutoHide()
-        guard !isScrubbing && !showEpisodeDrawer && !showSubtitleDialog else { return }
+        guard !isScrubbing && !showEpisodeDrawer && !showDiscTitlesDrawer && !showDvdRemote && !showSubtitleDialog else { return }
         hideTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if viewModel.isPlaying && !isScrubbing && !showEpisodeDrawer && !showSubtitleDialog {
+                if viewModel.isPlaying && !isScrubbing && !showEpisodeDrawer && !showDiscTitlesDrawer && !showDvdRemote && !showSubtitleDialog {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         showControls = false
                     }

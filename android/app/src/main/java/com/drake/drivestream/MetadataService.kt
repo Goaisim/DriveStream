@@ -25,7 +25,8 @@ data class ParsedMediaInfo(
     val season: Int?,
     val episode: Int?,
     val year: Int? = null,
-    val isMovie: Boolean = false
+    val isMovie: Boolean = false,
+    val discLabel: String? = null
 ) {
     val isEpisode: Boolean
         get() = season != null && episode != null
@@ -298,11 +299,16 @@ class MetadataService private constructor(context: Context) {
             )
         }
 
+        val isIsoFile = dotIndex > 0 && lastComponent.substring(dotIndex + 1).equals("iso", ignoreCase = true)
+        if (isIsoFile) {
+            parseIsoDiscFilename(baseName, validFolderHint)?.let { return it }
+        }
+
         val (year, titleWithoutYear) = extractReleaseYear(baseName)
         var cleaned = cleanTitle(titleWithoutYear)
         if (cleaned.isEmpty()) cleaned = cleanTitle(baseName)
         if (isSeasonFolderName(cleaned)) cleaned = ""
-        val resolved = if (cleaned.isEmpty()) (validFolderHint ?: baseName) else cleaned
+        val resolved = if (cleaned.isEmpty()) (validFolderHint ?: baseName) else normalizedDisplayCase(cleaned)
         return ParsedMediaInfo(
             title = resolved,
             season = null,
@@ -310,6 +316,50 @@ class MetadataService private constructor(context: Context) {
             year = year,
             isMovie = true
         )
+    }
+
+    private fun parseIsoDiscFilename(baseName: String, validFolderHint: String?): ParsedMediaInfo? {
+        val spaced = baseName.replace('.', ' ').replace('_', ' ')
+        for ((pattern, kind) in ISO_DISC_PATTERNS) {
+            val match = pattern.find(spaced) ?: continue
+            val firstNum = match.groupValues.getOrNull(1)?.toIntOrNull() ?: continue
+            val secondNum = match.groupValues.getOrNull(2)?.toIntOrNull()
+            val (season, discLabel) = when (kind) {
+                "season_disc" -> firstNum to if (secondNum != null) "Season $firstNum • Disc $secondNum" else "Season $firstNum"
+                "vol_disc" -> null to if (secondNum != null) "Vol $firstNum • Disc $secondNum" else "Vol $firstNum"
+                "disc" -> null to "Disc $firstNum"
+                "season" -> firstNum to "Season $firstNum"
+                else -> null to "Vol $firstNum"
+            }
+
+            val rawPrefix = spaced.substring(0, match.range.first)
+            var cleanedTitle = cleanTitle(rawPrefix)
+            if (isSeasonFolderName(cleanedTitle)) cleanedTitle = ""
+            if (cleanedTitle.isEmpty() && !validFolderHint.isNullOrEmpty()) {
+                cleanedTitle = validFolderHint
+            }
+            if (cleanedTitle.isEmpty()) {
+                cleanedTitle = cleanTitle(spaced)
+            }
+            return ParsedMediaInfo(
+                title = normalizedDisplayCase(cleanedTitle),
+                season = season,
+                episode = null,
+                year = extractReleaseYear(rawPrefix).first,
+                isMovie = false,
+                discLabel = discLabel
+            )
+        }
+        return null
+    }
+
+    private fun normalizedDisplayCase(text: String): String {
+        if (text.length <= 4 || text != text.uppercase(Locale.US) || text.none { it.isLetter() }) {
+            return text
+        }
+        return text.lowercase(Locale.US).split(' ').joinToString(" ") { word ->
+            word.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase(Locale.US) else ch.toString() }
+        }
     }
 
     suspend fun metadata(file: DriveFile): ShowMetadata {
@@ -1012,6 +1062,14 @@ class MetadataService private constructor(context: Context) {
             Regex("""(?<![A-Za-z0-9])S(\d{1,2})[.\s_-]?E(\d{1,3})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE),
             Regex("""(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)""", RegexOption.IGNORE_CASE),
             Regex("""(?<![A-Za-z0-9])Season\s*(\d{1,2})\s*(?:Episode|Ep\.?)\s*(\d{1,3})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+        )
+
+        private val ISO_DISC_PATTERNS = listOf(
+            Regex("""(?<![A-Za-z0-9])(?:Season|S)\s*(\d{1,2})[\s\-–—]*(?:Disc|Disk|D)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "season_disc",
+            Regex("""(?<![A-Za-z0-9])Vol(?:ume)?\s*(\d{1,2})[\s\-–—]*(?:Disc|Disk|D)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "vol_disc",
+            Regex("""(?<![A-Za-z0-9])(?:Disc|Disk)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "disc",
+            Regex("""(?<![A-Za-z0-9])(?:Season|S)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "season",
+            Regex("""(?<![A-Za-z0-9])Vol(?:ume)?\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "vol"
         )
 
         private val SEASON_NAME_REGEX = Regex(

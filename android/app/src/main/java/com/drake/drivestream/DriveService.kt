@@ -49,9 +49,17 @@ data class DriveFile(
     val isFolder: Boolean
         get() = effectiveMimeType == "application/vnd.google-apps.folder"
 
+    val isIso: Boolean
+        get() {
+            if (isFolder) return false
+            if (name.lowercase(Locale.US).endsWith(".iso")) return true
+            return effectiveMimeType.lowercase(Locale.US) == "application/x-iso9660-image"
+        }
+
     val isSupportedVideo: Boolean
         get() {
             if (isFolder) return false
+            if (isIso) return true
             if (effectiveMimeType.lowercase(Locale.US).startsWith("video/")) return true
             return fileExtension in VIDEO_EXTENSIONS
         }
@@ -150,8 +158,9 @@ class DriveService {
             val trimmedFolder = folderId?.trim().orEmpty()
             if (trimmedFolder.isEmpty()) {
                 val mediaFilter = "mimeType != 'application/vnd.google-apps.folder' and " +
-                    "(mimeType contains 'video/' or name contains '.mp4' or name contains '.m4v' or " +
-                    "name contains '.mov' or name contains '.mkv' or name contains '.avi')"
+                    "(mimeType contains 'video/' or mimeType = 'application/x-iso9660-image' or " +
+                    "mimeType = 'application/x-cd-image' or name contains '.mp4' or name contains '.m4v' or " +
+                    "name contains '.mov' or name contains '.mkv' or name contains '.avi' or name contains '.iso')"
                 val query = "trashed = false and $mediaFilter"
                 val videos = listAllPages(query = query, folderName = null, authManager = authManager)
                     .filter { it.isSupportedVideo }
