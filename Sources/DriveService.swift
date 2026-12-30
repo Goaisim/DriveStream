@@ -27,6 +27,7 @@ struct DriveFile: Identifiable, Codable, Hashable {
     let parents: [String]?
     let shortcutDetails: ShortcutDetails?
     var folderName: String?
+    var parentFolderNames: [String]? = nil
 
     var effectiveId: String {
         if mimeType == "application/vnd.google-apps.shortcut", let targetId = shortcutDetails?.targetId {
@@ -121,18 +122,24 @@ final class DriveService {
             return await populateMissingShowHints(for: videos, authManager: authManager)
         }
 
-        let initialHint = await resolveShowHint(forFolderId: trimmedFolder, authManager: authManager)
+        let initialAncestors = await resolveAncestorNames(forFolderId: trimmedFolder, authManager: authManager)
+        let initialHint = initialAncestors.first(where: { !isSeasonFolder($0) && !isGenericRootFolder($0) })
 
         // Breadth-first recursive scan across all subfolders (Season 01..04+) with pageSize=1000
         var allVideos: [DriveFile] = []
         var visitedFolders: Set<String> = [trimmedFolder]
-        var queue: [(id: String, showHint: String?)] = [(trimmedFolder, initialHint)]
+        var queue: [(id: String, showHint: String?, ancestors: [String])] = [(trimmedFolder, initialHint, initialAncestors)]
 
         while !queue.isEmpty {
             let current = queue.removeFirst()
             let escapedId = current.id.replacingOccurrences(of: "'", with: "\\'")
             let childrenQuery = "'\(escapedId)' in parents and trashed = false"
-            let children = try await listAllPages(query: childrenQuery, folderName: current.showHint, authManager: authManager)
+            let children = try await listAllPages(
+                query: childrenQuery,
+                folderName: current.showHint,
+                parentFolderNames: current.ancestors,
+                authManager: authManager
+            )
 
             for child in children {
                 if child.isFolder {
@@ -140,10 +147,12 @@ final class DriveService {
                     guard !visitedFolders.contains(targetFolderId) else { continue }
                     visitedFolders.insert(targetFolderId)
                     let nextHint = isSeasonFolder(child.name) ? current.showHint : child.name
-                    queue.append((targetFolderId, nextHint))
+                    let nextAncestors = Array(([child.name] + current.ancestors).prefix(8))
+                    queue.append((targetFolderId, nextHint, nextAncestors))
                 } else if child.isSupportedVideo {
                     var resolvedFile = child
                     resolvedFile.folderName = current.showHint
+                    resolvedFile.parentFolderNames = current.ancestors
                     allVideos.append(resolvedFile)
                 }
             }
@@ -163,40 +172,45 @@ final class DriveService {
     private func isSeasonFolder(_ name: String) -> Bool {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.range(
-            of: #"^(?:season(?:\s+.*|\d+)?|s\s*\d+|specials|extras)$"#,
+            of: #"^(?:season(?:\s+.*|\d+)?|s\s*\d+|series\s*\d+|disc\s*\d+|disk\s*\d+|dvd(?:\s*\d+)?|vol(?:ume)?\.?\s*\d+|specials|extras|isos?)$"#,
             options: [.regularExpression, .caseInsensitive]
         ) != nil
     }
 
     private func isGenericRootFolder(_ name: String) -> Bool {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ["my drive", "drive", "tv", "tv shows", "shows", "series", "videos", "movies", "media"].contains(lower)
+        return ["my drive", "drive", "tv", "tv shows", "shows", "shows and movies", "series", "videos", "movies", "media", "isos", "iso"].contains(lower)
     }
 
-    private func resolveShowHint(forFolderId folderId: String, authManager: AuthManager) async -> String? {
+    private func resolveAncestorNames(forFolderId folderId: String, authManager: AuthManager) async -> [String] {
         var cache: [String: DriveNodeMetadata] = [:]
-        return await resolveNonSeasonAncestor(folderId: folderId, cache: &cache, authManager: authManager)
+        return await collectAncestorNames(folderId: folderId, cache: &cache, authManager: authManager)
     }
 
     private func populateMissingShowHints(for files: [DriveFile], authManager: AuthManager) async -> [DriveFile] {
         var cache: [String: DriveNodeMetadata] = [:]
         var updated = files
         for idx in updated.indices {
-            guard updated[idx].folderName == nil,
+            guard updated[idx].folderName == nil || (updated[idx].parentFolderNames?.isEmpty ?? true),
                   let parentId = updated[idx].parents?.first else { continue }
-            updated[idx].folderName = await resolveNonSeasonAncestor(folderId: parentId, cache: &cache, authManager: authManager)
+            let ancestors = await collectAncestorNames(folderId: parentId, cache: &cache, authManager: authManager)
+            updated[idx].parentFolderNames = ancestors
+            if updated[idx].folderName == nil {
+                updated[idx].folderName = ancestors.first(where: { !isSeasonFolder($0) && !isGenericRootFolder($0) })
+            }
         }
         return updated
     }
 
-    private func resolveNonSeasonAncestor(
+    private func collectAncestorNames(
         folderId: String,
         cache: inout [String: DriveNodeMetadata],
         authManager: AuthManager
-    ) async -> String? {
+    ) async -> [String] {
+        var names: [String] = []
         var currentId: String? = folderId
         var depth = 0
-        while let id = currentId, depth < 4 {
+        while let id = currentId, depth < 6 {
             depth += 1
             let meta: DriveNodeMetadata?
             if let cached = cache[id] {
@@ -205,13 +219,11 @@ final class DriveService {
                 meta = try? await fetchFolderMetadata(id: id, authManager: authManager)
                 if let meta { cache[id] = meta }
             }
-            guard let node = meta else { return nil }
-            if !isSeasonFolder(node.name) {
-                return isGenericRootFolder(node.name) ? nil : node.name
-            }
+            guard let node = meta else { break }
+            names.append(node.name)
             currentId = node.parents?.first
         }
-        return nil
+        return names
     }
 
     private func fetchFolderMetadata(id: String, authManager: AuthManager) async throws -> DriveNodeMetadata {
@@ -226,7 +238,12 @@ final class DriveService {
 
     // MARK: - Private
 
-    private func listAllPages(query: String, folderName: String?, authManager: AuthManager) async throws -> [DriveFile] {
+    private func listAllPages(
+        query: String,
+        folderName: String?,
+        parentFolderNames: [String] = [],
+        authManager: AuthManager
+    ) async throws -> [DriveFile] {
         var collected: [DriveFile] = []
         var pageToken: String?
 
@@ -234,6 +251,9 @@ final class DriveService {
             let page = try await fetchPage(query: query, pageToken: pageToken, authManager: authManager)
             for var file in page.files {
                 file.folderName = folderName
+                if !parentFolderNames.isEmpty {
+                    file.parentFolderNames = parentFolderNames
+                }
                 collected.append(file)
             }
             pageToken = page.nextPageToken

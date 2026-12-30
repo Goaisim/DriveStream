@@ -46,6 +46,7 @@ final class LocalStreamProxy: ObservableObject {
     private var isoStructureCache: [String: IsoDiscStructure] = [:]
     private var isoCatalogCache: [String: DvdDiscCatalog] = [:]
     private var isoAllPgcsCache: [String: [Int: [DvdPgcItem]]] = [:]
+    private var isoMenusCache: [String: DvdDiscMenus] = [:]
 
     private init() {}
 
@@ -100,6 +101,11 @@ final class LocalStreamProxy: ObservableObject {
         return URL(string: "http://127.0.0.1:\(port)/iso/\(encoded)/vts/\(vtsNumber)/pgc/\(pgcIndex).vob")
     }
 
+    func virtualMenuURL(for fileId: String, vtsNumber: Int, menuPgcIndex: Int, port: Int = Int(LocalStreamProxy.port)) -> URL? {
+        let encoded = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        return URL(string: "http://127.0.0.1:\(port)/iso/\(encoded)/menu/\(vtsNumber)/\(menuPgcIndex).vob")
+    }
+
     func clearCache() {
         let waiters = resetCacheState()
         for waiter in waiters {
@@ -117,6 +123,7 @@ final class LocalStreamProxy: ObservableObject {
         isoStructureCache.removeAll()
         isoCatalogCache.removeAll()
         isoAllPgcsCache.removeAll()
+        isoMenusCache.removeAll()
         let pending = inFlightWaiters.values.flatMap { $0 }
         inFlightWaiters.removeAll()
         return pending
@@ -174,6 +181,114 @@ final class LocalStreamProxy: ObservableObject {
         return (pgc, slices, total)
     }
 
+    func scanDiscMenus(fileId: String, primaryVts: Int? = nil) async throws -> DvdDiscMenus {
+        if let cached = cachedMenusLocked(for: fileId) {
+            return cached
+        }
+        let structure = try await scanIsoStructure(fileId: fileId)
+        let resolvedPrimaryVts: Int?
+        if let primaryVts {
+            resolvedPrimaryVts = primaryVts
+        } else {
+            resolvedPrimaryVts = (try? await scanDiscCatalog(fileId: fileId))?.primaryVts
+        }
+
+        publishStatus("Scanning DVD menu screens & buttons…")
+        var titleTable: [DvdTitlePointer] = []
+        var allMenus: [DvdMenuPgc] = []
+
+        func readSegments(_ segs: [IsoVobSegment], maxBytes: Int64) async throws -> Data {
+            let total = segs.reduce(Int64(0)) { $0 + $1.byteLength }
+            guard total > 0, total <= maxBytes else { return Data() }
+            var out = Data()
+            out.reserveCapacity(Int(total))
+            for seg in segs {
+                out.append(try await readIsoBytes(fileId: fileId, offset: seg.byteOffset, length: Int(seg.byteLength)))
+            }
+            return out
+        }
+
+        if !structure.vmgIfo.isEmpty {
+            let vmgData = try await readSegments(structure.vmgIfo, maxBytes: 4 * 1024 * 1024)
+            titleTable = DvdIfoParser.parseVmgTitleTable(data: vmgData)
+            let vmgVobTotal = structure.vmgMenuVob.reduce(Int64(0)) { $0 + $1.byteLength }
+            if vmgVobTotal > 0 {
+                let parsed = DvdIfoParser.parseMenuPgciUt(vtsNumber: 0, data: vmgData, menuVobTotalBytes: vmgVobTotal)
+                allMenus.append(contentsOf: parsed)
+            }
+        }
+
+        let orderedVtsKeys = structure.menuVobsByVts.keys.sorted { a, b in
+            if a == resolvedPrimaryVts { return true }
+            if b == resolvedPrimaryVts { return false }
+            return a < b
+        }
+        for vtsNum in orderedVtsKeys {
+            guard let ifoSegs = structure.ifosByVts[vtsNum],
+                  let vobSegs = structure.menuVobsByVts[vtsNum],
+                  !ifoSegs.isEmpty, !vobSegs.isEmpty else { continue }
+            let ifoData = try await readSegments(ifoSegs, maxBytes: 4 * 1024 * 1024)
+            let vobTotal = vobSegs.reduce(Int64(0)) { $0 + $1.byteLength }
+            let parsed = DvdIfoParser.parseMenuPgciUt(vtsNumber: vtsNum, data: ifoData, menuVobTotalBytes: vobTotal)
+            allMenus.append(contentsOf: parsed)
+        }
+
+        // Probe first NAV packs (up to 4 MB per menu PGC) to extract real DVD button hitboxes.
+        let chunkSize = 512 * 1024
+        let maxProbeBytes: Int64 = 4 * 1024 * 1024
+        var scannedCount = 0
+        for idx in allMenus.indices {
+            guard scannedCount < 24 else { break }
+            let menu = allMenus[idx]
+            let menuVobSegs = menu.vtsNumber == 0 ? structure.vmgMenuVob : (structure.menuVobsByVts[menu.vtsNumber] ?? [])
+            guard !menuVobSegs.isEmpty else { continue }
+            let isoSlices = Self.mapCellsToIsoSegments(cells: menu.cells, vtsSegments: menuVobSegs)
+            guard !isoSlices.isEmpty else { continue }
+            scannedCount += 1
+
+            var probed: Int64 = 0
+            for slice in isoSlices {
+                var offsetInSlice: Int64 = 0
+                while offsetInSlice < slice.byteLength && probed < maxProbeBytes {
+                    let take = Int(min(Int64(chunkSize), min(slice.byteLength - offsetInSlice, maxProbeBytes - probed)))
+                    let alignedTake = (take / 2048) * 2048
+                    guard alignedTake >= 2048 else { break }
+                    let sample = (try? await readIsoBytes(fileId: fileId, offset: slice.byteOffset + offsetInSlice, length: alignedTake)) ?? Data()
+                    if sample.isEmpty { break }
+                    let buttons = DvdIfoParser.parsePciButtons(in: sample, defaultFrameHeight: menu.frameHeight)
+                    if !buttons.isEmpty {
+                        allMenus[idx].buttons = buttons
+                        probed = maxProbeBytes
+                        break
+                    }
+                    offsetInSlice += Int64(alignedTake)
+                    probed += Int64(alignedTake)
+                }
+                if probed >= maxProbeBytes { break }
+            }
+        }
+
+        let startMenu = DvdIfoParser.pickStartMenu(menus: allMenus, primaryVts: resolvedPrimaryVts)
+        let menus = DvdDiscMenus(menus: allMenus, titleTable: titleTable, startMenu: startMenu)
+        storeMenusLocked(menus, for: fileId)
+        publishStatus(startMenu != nil ? "Menu ready (\(allMenus.count) screens)" : "No DVD menu screens found")
+        return menus
+    }
+
+    fileprivate func resolveMenuStreamSegments(fileId: String, vtsNumber: Int, menuPgcIndex: Int) async throws -> (segments: [IsoVobSegment], totalBytes: Int64)? {
+        let structure = try await scanIsoStructure(fileId: fileId)
+        let menus = try await scanDiscMenus(fileId: fileId)
+        guard let menu = menus.menus.first(where: { $0.vtsNumber == vtsNumber && $0.menuPgcIndex == menuPgcIndex }) else {
+            return nil
+        }
+        let vobSegs = vtsNumber == 0 ? structure.vmgMenuVob : (structure.menuVobsByVts[vtsNumber] ?? [])
+        guard !vobSegs.isEmpty else { return nil }
+        let slices = Self.mapCellsToIsoSegments(cells: menu.cells, vtsSegments: vobSegs)
+        let total = slices.reduce(Int64(0)) { $0 + $1.byteLength }
+        guard total > 0 else { return nil }
+        return (slices, total)
+    }
+
     private func scanIsoStructure(fileId: String) async throws -> IsoDiscStructure {
         if let cached = cachedStructureLocked(for: fileId) {
             return cached
@@ -226,6 +341,20 @@ final class LocalStreamProxy: ObservableObject {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         return isoAllPgcsCache[fileId]?[vtsNumber]?.first(where: { $0.pgcIndex == pgcIndex })
+    }
+
+    private func cachedMenusLocked(for fileId: String) -> DvdDiscMenus? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return isoMenusCache[fileId]
+    }
+
+    private func storeMenusLocked(_ menus: DvdDiscMenus, for fileId: String) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if activeCacheFileId == fileId || activeCacheFileId == nil {
+            isoMenusCache[fileId] = menus
+        }
     }
 
     fileprivate static func mapCellsToIsoSegments(cells: [DvdCell], vtsSegments: [IsoVobSegment]) -> [IsoVobSegment] {
@@ -284,6 +413,7 @@ final class LocalStreamProxy: ObservableObject {
             isoStructureCache.removeAll()
             isoCatalogCache.removeAll()
             isoAllPgcsCache.removeAll()
+            isoMenusCache.removeAll()
             waiters = inFlightWaiters.values.flatMap { $0 }
             inFlightWaiters.removeAll()
         }
@@ -609,6 +739,7 @@ private enum ProxyRoute {
     case stream(fileId: String, isIso: Bool)
     case virtualVob(fileId: String, vtsNumber: Int)
     case virtualPgcVob(fileId: String, vtsNumber: Int, pgcIndex: Int)
+    case virtualMenuVob(fileId: String, vtsNumber: Int, menuPgcIndex: Int)
 }
 
 private func parseRangeSpec(_ rawHeader: String?) -> ParsedRangeSpec {
@@ -777,6 +908,11 @@ private final class ProxyConnectionHandler: NSObject, URLSessionDataDelegate, UR
             contentTypeOverride = "video/mpeg"
             handleVirtualPgcVob(fileId: fileId, vtsNumber: vtsNumber, pgcIndex: pgcIndex, rangeSpec: rangeSpec)
 
+        case .virtualMenuVob(let fileId, let vtsNumber, let menuPgcIndex):
+            targetFileId = fileId
+            contentTypeOverride = "video/mpeg"
+            handleVirtualMenuVob(fileId: fileId, vtsNumber: vtsNumber, menuPgcIndex: menuPgcIndex, rangeSpec: rangeSpec)
+
         case .virtualVob(let fileId, let vtsNumber):
             targetFileId = fileId
             contentTypeOverride = "video/mpeg"
@@ -805,8 +941,22 @@ private final class ProxyConnectionHandler: NSObject, URLSessionDataDelegate, UR
     private func parseRoute(components: URLComponents) -> ProxyRoute? {
         let path = components.path
         if path.hasPrefix("/iso/") {
-            // /iso/<fileId>/vts/<vtsNum>/pgc/<pgcIndex>.vob
             let parts = path.dropFirst("/iso/".count).split(separator: "/", omittingEmptySubsequences: true)
+            // /iso/<fileId>/menu/<vtsNum>/<menuPgcIndex>.vob
+            if parts.count == 4,
+               parts[1].lowercased() == "menu",
+               let vtsNumber = Int(parts[2]),
+               vtsNumber >= 0 {
+                let fileId = String(parts[0]).removingPercentEncoding ?? String(parts[0])
+                let menuPart = String(parts[3]).lowercased()
+                if menuPart.hasSuffix(".vob"),
+                   let menuIdx = Int(menuPart.dropLast(4)),
+                   menuIdx >= 0,
+                   !fileId.isEmpty {
+                    return .virtualMenuVob(fileId: fileId, vtsNumber: vtsNumber, menuPgcIndex: menuIdx)
+                }
+            }
+            // /iso/<fileId>/vts/<vtsNum>/pgc/<pgcIndex>.vob
             guard parts.count == 5,
                   parts[1].lowercased() == "vts",
                   parts[3].lowercased() == "pgc",
@@ -927,6 +1077,33 @@ private final class ProxyConnectionHandler: NSObject, URLSessionDataDelegate, UR
             } catch {
                 LocalStreamProxy.shared.publishStatus("PGC VOB error: \(error.localizedDescription)")
                 self.queue.async { self.sendSimpleError(status: 502, message: "PGC VOB Error") }
+            }
+        }
+    }
+
+    private func handleVirtualMenuVob(fileId: String, vtsNumber: Int, menuPgcIndex: Int, rangeSpec: ParsedRangeSpec) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                guard let resolved = try await LocalStreamProxy.shared.resolveMenuStreamSegments(
+                    fileId: fileId,
+                    vtsNumber: vtsNumber,
+                    menuPgcIndex: menuPgcIndex
+                ) else {
+                    self.queue.async { self.sendSimpleError(status: 404, message: "Menu Not Found") }
+                    return
+                }
+                let label = vtsNumber == 0 ? "VMG Menu \(menuPgcIndex)" : "VTS \(String(format: "%02d", vtsNumber)) Menu \(menuPgcIndex)"
+                try await self.serveVirtualSegments(
+                    fileId: fileId,
+                    segments: resolved.segments,
+                    totalBytes: resolved.totalBytes,
+                    rangeSpec: rangeSpec,
+                    label: label
+                )
+            } catch {
+                LocalStreamProxy.shared.publishStatus("Menu VOB error: \(error.localizedDescription)")
+                self.queue.async { self.sendSimpleError(status: 502, message: "Menu VOB Error") }
             }
         }
     }
@@ -1315,12 +1492,16 @@ private enum IsoReaderError: LocalizedError {
 private struct IsoDiscStructure {
     let titles: [IsoTitleSet]
     let ifosByVts: [Int: [IsoVobSegment]]
+    let menuVobsByVts: [Int: [IsoVobSegment]]
+    let vmgIfo: [IsoVobSegment]
+    let vmgMenuVob: [IsoVobSegment]
 }
 
 private struct IsoDiscReader {
     private static let sectorSize: Int64 = 2048
     private static let vtsRegex = try! NSRegularExpression(pattern: #"^VTS_(\d{2})_([1-9]\d*)\.VOB$"#, options: [.caseInsensitive])
     private static let ifoRegex = try! NSRegularExpression(pattern: #"^VTS_(\d{2})_0\.IFO$"#, options: [.caseInsensitive])
+    private static let menuVobRegex = try! NSRegularExpression(pattern: #"^VTS_(\d{2})_0\.VOB$"#, options: [.caseInsensitive])
 
     let totalSize: Int64
     let readBytes: (_ offset: Int64, _ length: Int) async throws -> Data
@@ -1332,7 +1513,7 @@ private struct IsoDiscReader {
         if let iso = try? await scanISO9660(), !iso.titles.isEmpty {
             return iso
         }
-        return IsoDiscStructure(titles: [], ifosByVts: [:])
+        return IsoDiscStructure(titles: [], ifosByVts: [:], menuVobsByVts: [:], vmgIfo: [], vmgMenuVob: [])
     }
 
     // MARK: - UDF 1.02 Reader (AVDP at sector 256 / offset 524288)
@@ -1351,7 +1532,7 @@ private struct IsoDiscReader {
     }
 
     private func scanUDF() async throws -> IsoDiscStructure {
-        let empty = IsoDiscStructure(titles: [], ifosByVts: [:])
+        let empty = IsoDiscStructure(titles: [], ifosByVts: [:], menuVobsByVts: [:], vmgIfo: [], vmgMenuVob: [])
         let avdpCandidates: [Int64] = [
             256 * Self.sectorSize,
             max(totalSize - Self.sectorSize, 0),
@@ -1441,22 +1622,41 @@ private struct IsoDiscReader {
 
         var collected: [Int: [(part: Int, segments: [IsoVobSegment])]] = [:]
         var ifos: [Int: [IsoVobSegment]] = [:]
+        var menuVobs: [Int: [IsoVobSegment]] = [:]
+        var vmgIfo: [IsoVobSegment] = []
+        var vmgMenuVob: [IsoVobSegment] = []
         for entry in vtsEntries where !entry.isDir {
-            let vobMatch = matchVtsVob(name: entry.name)
-            let ifoVts = matchVtsIfo(name: entry.name)
-            guard vobMatch != nil || ifoVts != nil else { continue }
+            let upper = entry.name.uppercased()
+            let vobMatch = matchVtsVob(name: upper)
+            let ifoVts = matchVtsIfo(name: upper)
+            let menuVts = matchVtsMenuVob(name: upper)
+            let isVmgIfo = upper == "VIDEO_TS.IFO"
+            let isVmgVob = upper == "VIDEO_TS.VOB"
+            guard vobMatch != nil || ifoVts != nil || menuVts != nil || isVmgIfo || isVmgVob else { continue }
             guard let fileFe = try await readUdfEntry(icb: entry.icb, blockSize: blockSize, partBase: partitionByteStart) else {
                 continue
             }
-            let segs = fileFe.extents.map { IsoVobSegment(fileName: entry.name.uppercased(), byteOffset: $0.offset, byteLength: $0.length) }
+            let segs = fileFe.extents.map { IsoVobSegment(fileName: upper, byteOffset: $0.offset, byteLength: $0.length) }
             guard !segs.isEmpty else { continue }
             if let vobMatch {
                 collected[vobMatch.vts, default: []].append((vobMatch.part, segs))
             } else if let ifoVts {
                 ifos[ifoVts] = segs
+            } else if let menuVts {
+                menuVobs[menuVts] = segs
+            } else if isVmgIfo {
+                vmgIfo = segs
+            } else if isVmgVob {
+                vmgMenuVob = segs
             }
         }
-        return IsoDiscStructure(titles: buildTitleSets(from: collected), ifosByVts: ifos)
+        return IsoDiscStructure(
+            titles: buildTitleSets(from: collected),
+            ifosByVts: ifos,
+            menuVobsByVts: menuVobs,
+            vmgIfo: vmgIfo,
+            vmgMenuVob: vmgMenuVob
+        )
     }
 
     private func readUdfEntry(
@@ -1632,7 +1832,7 @@ private struct IsoDiscReader {
     // MARK: - ISO 9660 Fallback Reader (PVD at sector 16 / offset 32768)
 
     private func scanISO9660() async throws -> IsoDiscStructure {
-        let empty = IsoDiscStructure(titles: [], ifosByVts: [:])
+        let empty = IsoDiscStructure(titles: [], ifosByVts: [:], menuVobsByVts: [:], vmgIfo: [], vmgMenuVob: [])
         let pvdOff = 16 * Self.sectorSize
         guard pvdOff + Self.sectorSize <= totalSize else { return empty }
         let pvd = try await readBytes(pvdOff, Int(Self.sectorSize))
@@ -1670,14 +1870,29 @@ private struct IsoDiscReader {
 
         var collected: [Int: [(part: Int, segments: [IsoVobSegment])]] = [:]
         var ifos: [Int: [IsoVobSegment]] = [:]
+        var menuVobs: [Int: [IsoVobSegment]] = [:]
+        var vmgIfo: [IsoVobSegment] = []
+        var vmgMenuVob: [IsoVobSegment] = []
         for (upperName, segs) in byFileName {
             if let parsed = matchVtsVob(name: upperName) {
                 collected[parsed.vts, default: []].append((parsed.part, segs))
             } else if let ifoVts = matchVtsIfo(name: upperName) {
                 ifos[ifoVts] = segs
+            } else if let menuVts = matchVtsMenuVob(name: upperName) {
+                menuVobs[menuVts] = segs
+            } else if upperName == "VIDEO_TS.IFO" {
+                vmgIfo = segs
+            } else if upperName == "VIDEO_TS.VOB" {
+                vmgMenuVob = segs
             }
         }
-        return IsoDiscStructure(titles: buildTitleSets(from: collected), ifosByVts: ifos)
+        return IsoDiscStructure(
+            titles: buildTitleSets(from: collected),
+            ifosByVts: ifos,
+            menuVobsByVts: menuVobs,
+            vmgIfo: vmgIfo,
+            vmgMenuVob: vmgMenuVob
+        )
     }
 
     private func readIsoDirectory(lba: Int64, length: Int64, blockSize: Int64) async throws -> [(name: String, lba: Int64, length: Int64, isDir: Bool)] {
@@ -1731,6 +1946,15 @@ private struct IsoDiscReader {
     private func matchVtsIfo(name: String) -> Int? {
         let ns = name as NSString
         guard let match = Self.ifoRegex.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges >= 2 else {
+            return nil
+        }
+        return Int(ns.substring(with: match.range(at: 1)))
+    }
+
+    private func matchVtsMenuVob(name: String) -> Int? {
+        let ns = name as NSString
+        guard let match = Self.menuVobRegex.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)),
               match.numberOfRanges >= 2 else {
             return nil
         }

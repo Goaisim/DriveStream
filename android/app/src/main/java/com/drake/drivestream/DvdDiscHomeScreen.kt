@@ -1,5 +1,8 @@
 package com.drake.drivestream
 
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -7,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,10 +18,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -52,11 +58,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.Media
+import org.videolan.libvlc.MediaPlayer
+import org.videolan.libvlc.util.VLCVideoLayout
 import java.util.Locale
+import java.util.concurrent.Executors
 
 @Composable
 fun DvdDiscHomeScreen(
@@ -72,6 +84,8 @@ fun DvdDiscHomeScreen(
     val progressMap by playbackStore.progressByFileId.collectAsState()
 
     var catalog by remember(item.file.effectiveId) { mutableStateOf<DvdDiscCatalog?>(null) }
+    var discMenus by remember(item.file.effectiveId) { mutableStateOf<DvdDiscMenus?>(null) }
+    var showVirtualMenu by remember(item.file.effectiveId) { mutableStateOf(false) }
     var tvMazeEpisodes by remember(item.file.effectiveId) { mutableStateOf<Map<Int, ShowMetadata>>(emptyMap()) }
     var isLoading by remember(item.file.effectiveId) { mutableStateOf(true) }
     var errorMessage by remember(item.file.effectiveId) { mutableStateOf<String?>(null) }
@@ -145,9 +159,27 @@ fun DvdDiscHomeScreen(
         onLaunchPlayback(ActiveTvPlayback(episodes = listOf(ep), initialEpisode = ep))
     }
 
-    BackHandler(enabled = true) {
+    BackHandler(enabled = !showVirtualMenu) {
         proxy.clearCache()
         onClose()
+    }
+
+    val loadedMenus = discMenus
+    val startMenu = loadedMenus?.startMenu
+    if (showVirtualMenu && loadedMenus != null && startMenu != null) {
+        VirtualDvdMenuOverlay(
+            fileId = item.file.effectiveId,
+            discTitle = discHeaderTitle,
+            catalog = catalog ?: DvdDiscCatalog(item.file.effectiveId, null, emptyList(), null, emptyList()),
+            menus = loadedMenus,
+            initialMenu = startMenu,
+            onSelectPgc = { pgc ->
+                showVirtualMenu = false
+                catalog?.let { launchPgc(it, pgc) }
+            },
+            onClose = { showVirtualMenu = false }
+        )
+        return
     }
 
     DisposableEffect(item.file.effectiveId) {
@@ -167,6 +199,7 @@ fun DvdDiscHomeScreen(
             }
             catalog = scanned
             tvMazeEpisodes = matched
+            discMenus = runCatching { proxy.scanDiscMenus(item.file.effectiveId, scanned.primaryVts) }.getOrNull()
             isLoading = false
         } catch (e: Exception) {
             errorMessage = e.message ?: "Failed to read DVD .IFO tables"
@@ -305,6 +338,13 @@ fun DvdDiscHomeScreen(
                                 } else Modifier,
                                 onClick = { launchOriginalAnimatedMenu() }
                             )
+                            if (discMenus?.startMenu != null) {
+                                TvActionButton(
+                                    label = "Virtual DVD Menu",
+                                    icon = Icons.Default.VideoLibrary,
+                                    onClick = { showVirtualMenu = true }
+                                )
+                            }
                         }
                     }
                 }
@@ -495,6 +535,289 @@ private fun DvdPgcTvRow(
                 color = Color(0xFFD97706),
                 trackColor = Color.White.copy(alpha = 0.2f)
             )
+        }
+    }
+}
+
+@Composable
+private fun VirtualDvdMenuOverlay(
+    fileId: String,
+    discTitle: String,
+    catalog: DvdDiscCatalog,
+    menus: DvdDiscMenus,
+    initialMenu: DvdMenuPgc,
+    onSelectPgc: (DvdPgcItem) -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val proxy = remember(context) { LocalStreamProxy.getInstance(context).also { it.ensureStarted() } }
+    var currentMenu by remember { mutableStateOf(initialMenu) }
+    var isLoading by remember { mutableStateOf(true) }
+    var showOutlines by remember { mutableStateOf(true) }
+    var toast by remember { mutableStateOf<String?>(null) }
+    var isDisposed by remember { mutableStateOf(false) }
+
+    val libVlc = remember(context) {
+        LibVLC(context, arrayListOf("--network-caching=1000", "--aout=android_audiotrack", "--no-sub-autodetect-file"))
+    }
+    val mediaPlayer = remember(libVlc) { MediaPlayer(libVlc) }
+    val vlcExecutor = remember(libVlc) {
+        Executors.newSingleThreadExecutor { r -> Thread(r, "VLC-Menu").apply { isDaemon = true } }
+    }
+
+    fun playMenu(menu: DvdMenuPgc) {
+        isLoading = true
+        val url = proxy.virtualMenuUrl(fileId, menu.vtsNumber, menu.menuPgcIndex)
+        val media = Media(libVlc, Uri.parse(url)).apply {
+            addOption(":network-caching=1000")
+            addOption(":no-sub-autodetect-file")
+        }
+        vlcExecutor.execute {
+            if (isDisposed) {
+                runCatching { media.release() }
+                return@execute
+            }
+            runCatching { mediaPlayer.stop() }
+            if (isDisposed) {
+                runCatching { media.release() }
+                return@execute
+            }
+            mediaPlayer.media = media
+            media.release()
+            mediaPlayer.play()
+        }
+    }
+
+    fun handleButton(btn: DvdMenuButton) {
+        when (val action = btn.action) {
+            is DvdMenuAction.LinkMenuPgc -> {
+                val next = menus.menus.firstOrNull {
+                    it.vtsNumber == currentMenu.vtsNumber && it.menuPgcIndex == action.pgcIndex
+                }
+                if (next != null) {
+                    currentMenu = next
+                    playMenu(next)
+                } else {
+                    toast = "Submenu not found — use quick bar below"
+                }
+            }
+            is DvdMenuAction.JumpVtsTitle -> {
+                val idx = action.titleNumber - 1
+                val ep = catalog.episodes.getOrNull(idx)
+                if (ep != null) onSelectPgc(ep)
+                else toast = "Button → Title ${action.titleNumber} — pick episode below"
+            }
+            is DvdMenuAction.JumpGlobalTitle -> {
+                val ptr = menus.titleTable.firstOrNull { it.globalTitle == action.titleNumber }
+                val candidates = if (ptr != null) (catalog.episodes + catalog.extras).filter { it.vtsNumber == ptr.vtsNumber } else emptyList()
+                val match = ptr?.let { candidates.getOrNull(it.vtsTitleNumber - 1) }
+                    ?: catalog.episodes.getOrNull(action.titleNumber - 1)
+                if (match != null) onSelectPgc(match)
+                else toast = "Button → Title ${action.titleNumber} — pick episode below"
+            }
+            is DvdMenuAction.JumpRootMenu -> {
+                val target = action.vtsNumber?.let { vts ->
+                    menus.menus.firstOrNull { it.vtsNumber == vts && it.menuType == 0x03 }
+                } ?: menus.startMenu
+                if (target != null) {
+                    currentMenu = target
+                    playMenu(target)
+                }
+            }
+            is DvdMenuAction.LinkCell, is DvdMenuAction.Unknown -> {
+                toast = "Complex disc command — use quick bar below"
+            }
+        }
+    }
+
+    BackHandler(enabled = true) { onClose() }
+
+    LaunchedEffect(toast) {
+        if (toast != null) {
+            delay(2_000L)
+            toast = null
+        }
+    }
+
+    DisposableEffect(mediaPlayer) {
+        isDisposed = false
+        mediaPlayer.setEventListener { ev ->
+            mainHandler.post {
+                if (isDisposed) return@post
+                when (ev.type) {
+                    MediaPlayer.Event.Playing -> isLoading = false
+                    MediaPlayer.Event.EndReached -> if (!isDisposed) playMenu(currentMenu)
+                    MediaPlayer.Event.EncounteredError -> {
+                        isLoading = false
+                        toast = "Could not play menu VOB — use quick bar below"
+                    }
+                }
+            }
+        }
+        onDispose {
+            isDisposed = true
+            mediaPlayer.setEventListener(null)
+            proxy.abortActiveStreams()
+            runCatching { mediaPlayer.detachViews() }
+            vlcExecutor.execute {
+                runCatching { mediaPlayer.stop() }
+                runCatching { mediaPlayer.release() }
+                runCatching { libVlc.release() }
+            }
+            vlcExecutor.shutdown()
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        AndroidView(
+            factory = { ctx ->
+                VLCVideoLayout(ctx).also { layout ->
+                    mediaPlayer.attachViews(layout, null, false, false)
+                    layout.post {
+                        if (!isDisposed) playMenu(initialMenu)
+                    }
+                }
+            },
+            update = {},
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // D-Pad-focusable button hitboxes aligned to aspect-fit video frame
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val containerW = maxWidth.value
+            val containerH = maxHeight.value
+            val videoAspect = 720f / maxOf(currentMenu.frameHeight, 1).toFloat()
+            val containerAspect = if (containerH > 0f) containerW / containerH else videoAspect
+            val fitW = if (containerAspect > videoAspect) containerH * videoAspect else containerW
+            val fitH = if (containerAspect > videoAspect) containerH else containerW / videoAspect
+            val offX = (containerW - fitW) / 2f
+            val offY = (containerH - fitH) / 2f
+
+            currentMenu.buttons.forEach { btn ->
+                var focused by remember(currentMenu.id, btn.index) { mutableStateOf(false) }
+                Box(
+                    modifier = Modifier
+                        .offset(x = (offX + btn.normX * fitW).dp, y = (offY + btn.normY * fitH).dp)
+                        .width(maxOf(btn.normW * fitW, 36f).dp)
+                        .height(maxOf(btn.normH * fitH, 28f).dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            when {
+                                focused -> Color(0xFFD97706).copy(alpha = 0.28f)
+                                showOutlines -> Color(0xFFD97706).copy(alpha = 0.1f)
+                                else -> Color.Transparent
+                            }
+                        )
+                        .border(
+                            width = if (focused) 3.dp else if (showOutlines) 1.5.dp else 0.dp,
+                            color = if (focused) Color.White else if (showOutlines) Color(0xFFD97706).copy(alpha = 0.75f) else Color.Transparent,
+                            shape = RoundedCornerShape(6.dp)
+                        )
+                        .onFocusChanged { focused = it.isFocused }
+                        .focusable()
+                        .clickable { handleButton(btn) }
+                ) {
+                    if (showOutlines || focused) {
+                        Text(
+                            text = "${btn.index}",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .padding(2.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0xFFD97706))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (isLoading) {
+            CircularProgressIndicator(
+                color = Color(0xFFD97706),
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
+        toast?.let { msg ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.82f))
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(msg, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        // Top bar
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.55f))
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            TvActionButton(label = "List View", icon = Icons.AutoMirrored.Filled.ArrowBack, onClick = onClose)
+            Text(
+                text = "$discTitle • ${currentMenu.roleLabel}",
+                color = Color.White,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            TvActionButton(
+                label = if (showOutlines) "Hide Hitboxes" else "Show Hitboxes",
+                onClick = { showOutlines = !showOutlines }
+            )
+            if (menus.menus.size > 1) {
+                TvActionButton(
+                    label = "Next Menu",
+                    onClick = {
+                        val curIdx = menus.menus.indexOfFirst { it.id == currentMenu.id }
+                        val next = menus.menus[(curIdx + 1) % menus.menus.size]
+                        currentMenu = next
+                        playMenu(next)
+                    }
+                )
+            }
+        }
+
+        // Quick-bar at bottom for complex GPRM DVD menus
+        LazyRow(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.72f))
+                .padding(horizontal = 24.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            catalog.episodes.firstOrNull()?.let { first ->
+                item(key = "vm-playall") {
+                    TvActionButton(label = "Play All", icon = Icons.Default.PlayArrow, isPrimary = true) {
+                        onSelectPgc(first)
+                    }
+                }
+            }
+            itemsIndexed(catalog.episodes, key = { _, ep -> "vm-${ep.id}" }) { _, ep ->
+                TvActionButton(label = "Ep ${ep.episodeNumber ?: (ep.pgcIndex + 1)}") {
+                    onSelectPgc(ep)
+                }
+            }
+            itemsIndexed(catalog.extras, key = { _, ex -> "vm-ex-${ex.id}" }) { idx, ex ->
+                TvActionButton(label = "Extra ${idx + 1}") {
+                    onSelectPgc(ex)
+                }
+            }
         }
     }
 }

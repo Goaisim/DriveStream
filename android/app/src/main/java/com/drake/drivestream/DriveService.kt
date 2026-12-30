@@ -24,7 +24,8 @@ data class DriveFile(
     val parents: List<String>,
     val shortcutTargetId: String?,
     val shortcutTargetMimeType: String?,
-    val folderName: String? = null
+    val folderName: String? = null,
+    val parentFolderNames: List<String> = emptyList()
 ) {
     val effectiveId: String
         get() = if (mimeType == "application/vnd.google-apps.shortcut" && !shortcutTargetId.isNullOrBlank()) {
@@ -167,27 +168,29 @@ class DriveService {
                 return@withContext populateMissingShowHints(videos, authManager)
             }
 
-            val initialHint = resolveShowHint(trimmedFolder, authManager)
+            val initialAncestors = resolveAncestorNames(trimmedFolder, authManager)
+            val initialHint = initialAncestors.firstOrNull { !isSeasonFolder(it) && !isGenericRootFolder(it) }
 
             val allVideos = mutableListOf<DriveFile>()
             val visitedFolders = hashSetOf(trimmedFolder)
-            val queue = ArrayDeque<Pair<String, String?>>()
-            queue.addLast(trimmedFolder to initialHint)
+            val queue = ArrayDeque<Triple<String, String?, List<String>>>()
+            queue.addLast(Triple(trimmedFolder, initialHint, initialAncestors))
 
             while (queue.isNotEmpty()) {
-                val (currentId, currentHint) = queue.removeFirst()
+                val (currentId, currentHint, currentAncestors) = queue.removeFirst()
                 val escapedId = currentId.replace("'", "\\'")
                 val childrenQuery = "'$escapedId' in parents and trashed = false"
-                val children = listAllPages(childrenQuery, currentHint, authManager)
+                val children = listAllPages(childrenQuery, currentHint, currentAncestors, authManager)
 
                 for (child in children) {
                     if (child.isFolder) {
                         val targetFolderId = child.effectiveId
                         if (!visitedFolders.add(targetFolderId)) continue
                         val nextHint = if (isSeasonFolder(child.name)) currentHint else child.name
-                        queue.addLast(targetFolderId to nextHint)
+                        val nextAncestors = (listOf(child.name) + currentAncestors).take(8)
+                        queue.addLast(Triple(targetFolderId, nextHint, nextAncestors))
                     } else if (child.isSupportedVideo) {
-                        allVideos.add(child.copy(folderName = currentHint))
+                        allVideos.add(child.copy(folderName = currentHint, parentFolderNames = currentAncestors))
                     }
                 }
             }
@@ -203,9 +206,9 @@ class DriveService {
         return name.trim().lowercase(Locale.US) in GENERIC_ROOTS
     }
 
-    private suspend fun resolveShowHint(folderId: String, authManager: AuthManager): String? {
+    private suspend fun resolveAncestorNames(folderId: String, authManager: AuthManager): List<String> {
         val cache = hashMapOf<String, DriveNodeMetadata>()
-        return resolveNonSeasonAncestor(folderId, cache, authManager)
+        return collectAncestorNames(folderId, cache, authManager)
     }
 
     private suspend fun populateMissingShowHints(
@@ -214,34 +217,33 @@ class DriveService {
     ): List<DriveFile> {
         val cache = hashMapOf<String, DriveNodeMetadata>()
         return files.map { file ->
-            if (file.folderName != null || file.parents.isEmpty()) {
+            if ((file.folderName != null && file.parentFolderNames.isNotEmpty()) || file.parents.isEmpty()) {
                 file
             } else {
-                val hint = resolveNonSeasonAncestor(file.parents.first(), cache, authManager)
-                file.copy(folderName = hint)
+                val ancestors = collectAncestorNames(file.parents.first(), cache, authManager)
+                val hint = file.folderName ?: ancestors.firstOrNull { !isSeasonFolder(it) && !isGenericRootFolder(it) }
+                file.copy(folderName = hint, parentFolderNames = ancestors)
             }
         }
     }
 
-    private suspend fun resolveNonSeasonAncestor(
+    private suspend fun collectAncestorNames(
         folderId: String,
         cache: MutableMap<String, DriveNodeMetadata>,
         authManager: AuthManager
-    ): String? {
+    ): List<String> {
+        val names = mutableListOf<String>()
         var currentId: String? = folderId
         var depth = 0
-        while (currentId != null && depth < 4) {
+        while (currentId != null && depth < 6) {
             depth += 1
             val meta = cache[currentId] ?: runCatching {
                 fetchFolderMetadata(currentId!!, authManager)
-            }.getOrNull()?.also { cache[currentId!!] = it } ?: return null
-
-            if (!isSeasonFolder(meta.name)) {
-                return if (isGenericRootFolder(meta.name)) null else meta.name
-            }
+            }.getOrNull()?.also { cache[currentId!!] = it } ?: break
+            names.add(meta.name)
             currentId = meta.parents.firstOrNull()
         }
-        return null
+        return names
     }
 
     private suspend fun fetchFolderMetadata(id: String, authManager: AuthManager): DriveNodeMetadata {
@@ -265,6 +267,7 @@ class DriveService {
     private suspend fun listAllPages(
         query: String,
         folderName: String?,
+        parentFolderNames: List<String> = emptyList(),
         authManager: AuthManager
     ): List<DriveFile> {
         val collected = mutableListOf<DriveFile>()
@@ -272,7 +275,7 @@ class DriveService {
         do {
             val page = fetchPage(query, pageToken, authManager)
             for (file in page.files) {
-                collected.add(file.copy(folderName = folderName))
+                collected.add(file.copy(folderName = folderName, parentFolderNames = parentFolderNames))
             }
             pageToken = page.nextPageToken
         } while (!pageToken.isNullOrEmpty())
@@ -372,12 +375,12 @@ class DriveService {
         const val DEFAULT_FOLDER_ID = "89VXpiNB2PxwnR__gNUwAuwU2wnsT1ME"
 
         private val SEASON_FOLDER_REGEX = Regex(
-            """^(?:season(?:\s+.*|\d+)?|s\s*\d+|specials|extras)$""",
+            """^(?:season(?:\s+.*|\d+)?|s\s*\d+|series\s*\d+|disc\s*\d+|disk\s*\d+|dvd(?:\s*\d+)?|vol(?:ume)?\.?\s*\d+|specials|extras|isos?)$""",
             RegexOption.IGNORE_CASE
         )
 
         private val GENERIC_ROOTS = setOf(
-            "my drive", "drive", "tv", "tv shows", "shows", "series", "videos", "movies", "media"
+            "my drive", "drive", "tv", "tv shows", "shows", "shows and movies", "series", "videos", "movies", "media", "isos", "iso"
         )
     }
 }

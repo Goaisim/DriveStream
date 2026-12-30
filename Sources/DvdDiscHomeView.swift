@@ -6,12 +6,17 @@ struct DvdDiscHomeView: View {
 
     @ObservedObject private var playbackStore = PlaybackStore.shared
     @ObservedObject private var proxy = LocalStreamProxy.shared
+    @AppStorage("dvd_open_to_start_menu") private var openDvdToStartMenu = false
 
     @State private var catalog: DvdDiscCatalog?
+    @State private var discMenus: DvdDiscMenus?
     @State private var tvMazeEpisodes: [Int: TMDBMetadata] = [:]
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var activePlayback: ActivePlayback?
+    @State private var showDvdMenu = false
+    @State private var pendingPgcAfterMenuClose: DvdPgcItem?
+    @State private var didAutoOpenMenu = false
     @State private var fallbackTitles: [IsoTitleSet] = []
 
     private var discHeaderTitle: String {
@@ -86,6 +91,29 @@ struct DvdDiscHomeView: View {
                     engine: playback.engine,
                     clearProxyOnClose: false
                 )
+            }
+            .fullScreenCover(isPresented: $showDvdMenu, onDismiss: {
+                if let pending = pendingPgcAfterMenuClose, let catalog {
+                    pendingPgcAfterMenuClose = nil
+                    launchCatalog(catalog: catalog, startingAt: pending)
+                }
+            }) {
+                if let menus = discMenus, let startMenu = menus.startMenu {
+                    DvdMenuPlayerView(
+                        fileId: item.file.effectiveId,
+                        discTitle: discHeaderTitle,
+                        catalog: catalog ?? DvdDiscCatalog(fileId: item.file.effectiveId, primaryVts: nil, episodes: [], playAllPgc: nil, extras: []),
+                        menus: menus,
+                        initialMenu: startMenu,
+                        onSelectPgc: { pgc in
+                            pendingPgcAfterMenuClose = pgc
+                            showDvdMenu = false
+                        },
+                        onClose: {
+                            showDvdMenu = false
+                        }
+                    )
+                }
             }
         }
     }
@@ -189,6 +217,19 @@ struct DvdDiscHomeView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+            if discMenus?.startMenu != nil {
+                Button {
+                    showDvdMenu = true
+                } label: {
+                    Label("DVD Start Menu", systemImage: "opticaldisc.fill")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(Color.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color.orange.opacity(0.92))
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
@@ -348,10 +389,18 @@ struct DvdDiscHomeView: View {
             let (scanned, matched) = try await (catalogTask, tvMazeTask)
             catalog = scanned
             tvMazeEpisodes = matched
+            discMenus = try? await LocalStreamProxy.shared.scanDiscMenus(
+                fileId: item.file.effectiveId,
+                primaryVts: scanned.primaryVts
+            )
             if scanned.isEmpty {
                 fallbackTitles = (try? await LocalStreamProxy.shared.scanIsoTitles(fileId: item.file.effectiveId)) ?? []
             }
             isLoading = false
+            if openDvdToStartMenu && !didAutoOpenMenu && discMenus?.startMenu != nil {
+                didAutoOpenMenu = true
+                showDvdMenu = true
+            }
         } catch {
             errorMessage = error.localizedDescription
             isLoading = false

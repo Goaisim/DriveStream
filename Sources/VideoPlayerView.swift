@@ -247,6 +247,7 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     private var didApplyInitialSubtitleSetting = false
     private var userToggledSubtitles = false
     private var didStop = false
+    private var isBackgrounded = false
     private var didTriggerIsoVobFallback = false
     private var pendingDirectIsoError = false
     private var isoScanTask: Task<Void, Never>?
@@ -254,6 +255,7 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     private var seekIgnoreUntil: Date = .distantPast
     private var vlcLengthMs: Int32 = 0
     private let clearProxyOnClose: Bool
+    private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
 
     var isNativeMenuIso: Bool {
         currentEpisode.isIso && !currentEpisode.isPgcVirtualStream
@@ -289,6 +291,61 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         super.init()
         player.drawable = videoSurfaceView
         player.delegate = self
+        installLifecycleObservers()
+    }
+
+    deinit {
+        let tokens = lifecycleObservers
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func installLifecycleObservers() {
+        let nc = NotificationCenter.default
+        lifecycleObservers.append(
+            nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.handleBackgroundTransition() }
+            }
+        )
+        lifecycleObservers.append(
+            nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.handleBackgroundTransition() }
+            }
+        )
+        lifecycleObservers.append(
+            nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                if raw == AVAudioSession.InterruptionType.began.rawValue {
+                    Task { @MainActor in self?.handleBackgroundTransition() }
+                }
+            }
+        )
+    }
+
+    private func removeLifecycleObservers() {
+        let nc = NotificationCenter.default
+        for token in lifecycleObservers {
+            nc.removeObserver(token)
+        }
+        lifecycleObservers.removeAll()
+    }
+
+    func handleBackgroundTransition() {
+        guard !didStop else { return }
+        isBackgrounded = true
+        saveProgress(force: true)
+        SyncManager.shared.scheduleSyncAfterChange()
+        player.pause()
+        player.audio?.isMuted = true
+        isPlaying = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func handleForegroundActive() {
+        guard !didStop else { return }
+        isBackgrounded = false
+        player.audio?.isMuted = false
     }
 
     func startPlayback() async {
@@ -551,6 +608,8 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
         if player.isPlaying {
             player.pause()
         } else {
+            try? AVAudioSession.sharedInstance().setActive(true)
+            player.audio?.isMuted = false
             player.play()
         }
         isPlaying = player.isPlaying
@@ -641,13 +700,17 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
     func stopAndSave() {
         guard !didStop else { return }
         didStop = true
+        removeLifecycleObservers()
         isoScanTask?.cancel()
         isoScanTask = nil
         saveProgress(force: true)
         SyncManager.shared.scheduleSyncAfterChange()
         player.delegate = nil
+        player.pause()
         player.stop()
         player.drawable = nil
+        player.media = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         if clearProxyOnClose {
             LocalStreamProxy.shared.clearCache()
         }
@@ -724,6 +787,12 @@ private final class VLCPlayerViewModel: NSObject, ObservableObject, VLCMediaPlay
             self.isPlaying = self.player.isPlaying
 
             if state == .playing || state == .paused {
+                if state == .playing && self.isBackgrounded {
+                    self.player.pause()
+                    self.player.audio?.isMuted = true
+                    self.isPlaying = false
+                    return
+                }
                 self.isLoading = false
                 self.applyInitialSubtitleOffIfNeeded()
                 self.syncTimeState()
@@ -791,6 +860,7 @@ private struct VLCVideoSurfaceView: UIViewRepresentable {
 private struct VLCPlayerContainerView: View {
     let onClose: () -> Void
 
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var viewModel: VLCPlayerViewModel
     @ObservedObject private var proxy = LocalStreamProxy.shared
 
@@ -970,6 +1040,16 @@ private struct VLCPlayerContainerView: View {
         .task {
             scheduleAutoHide()
             await viewModel.startPlayback()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background, .inactive:
+                viewModel.handleBackgroundTransition()
+            case .active:
+                viewModel.handleForegroundActive()
+            @unknown default:
+                break
+            }
         }
         .onDisappear {
             cancelAutoHide()
@@ -1777,8 +1857,8 @@ private struct AVPlayerViewControllerWrapper: UIViewControllerRepresentable {
 
         let controller = AVPlayerViewController()
         controller.player = player
-        controller.allowsPictureInPicturePlayback = true
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.allowsPictureInPicturePlayback = false
+        controller.canStartPictureInPictureAutomaticallyFromInline = false
         controller.showsPlaybackControls = true
 
         context.coordinator.configure(player: player, item: playerItem)
@@ -1794,6 +1874,7 @@ private struct AVPlayerViewControllerWrapper: UIViewControllerRepresentable {
         }
         uiViewController.player?.pause()
         uiViewController.player = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     @MainActor
@@ -1805,14 +1886,39 @@ private struct AVPlayerViewControllerWrapper: UIViewControllerRepresentable {
         private var statusObservation: NSKeyValueObservation?
         private var timeControlStatusObservation: NSKeyValueObservation?
         private var didSeekToSavedPosition = false
+        private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
 
         nonisolated init(fileId: String, persistProgress: Bool) {
             self.fileId = fileId
             self.persistProgress = persistProgress
         }
 
+        deinit {
+            for token in lifecycleObservers {
+                NotificationCenter.default.removeObserver(token)
+            }
+        }
+
         func configure(player: AVPlayer, item: AVPlayerItem) {
             self.player = player
+            let nc = NotificationCenter.default
+            lifecycleObservers.append(
+                nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.persistCurrentTime()
+                        self?.player?.pause()
+                        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    }
+                }
+            )
+            lifecycleObservers.append(
+                nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.persistCurrentTime()
+                        self?.player?.pause()
+                    }
+                }
+            )
 
             guard persistProgress else { return }
 
@@ -1859,6 +1965,11 @@ private struct AVPlayerViewControllerWrapper: UIViewControllerRepresentable {
         }
 
         func teardown() {
+            let nc = NotificationCenter.default
+            for token in lifecycleObservers {
+                nc.removeObserver(token)
+            }
+            lifecycleObservers.removeAll()
             if persistProgress {
                 persistCurrentTime()
                 SyncManager.shared.scheduleSyncAfterChange()

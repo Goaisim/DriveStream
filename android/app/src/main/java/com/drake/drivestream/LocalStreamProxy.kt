@@ -56,6 +56,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
     private val isoStructureCache = HashMap<String, IsoDiscStructure>()
     private val isoCatalogCache = HashMap<String, DvdDiscCatalog>()
     private val isoAllPgcsCache = HashMap<String, Map<Int, List<DvdPgcItem>>>()
+    private val isoMenusCache = HashMap<String, DvdDiscMenus>()
 
     data class IsoVobSegment(
         val fileName: String,
@@ -71,13 +72,22 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
 
     data class IsoDiscStructure(
         val titles: List<IsoTitleSet>,
-        val ifosByVts: Map<Int, List<IsoVobSegment>>
+        val ifosByVts: Map<Int, List<IsoVobSegment>>,
+        val menuVobsByVts: Map<Int, List<IsoVobSegment>> = emptyMap(),
+        val vmgIfo: List<IsoVobSegment> = emptyList(),
+        val vmgMenuVob: List<IsoVobSegment> = emptyList()
     )
 
     private data class PgcRoute(
         val fileId: String,
         val vtsNumber: Int,
         val pgcIndex: Int
+    )
+
+    private data class MenuRoute(
+        val fileId: String,
+        val vtsNumber: Int,
+        val menuPgcIndex: Int
     )
 
     data class HlsHeaderSession(
@@ -157,6 +167,11 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         return "http://127.0.0.1:$PORT/iso/${Uri.encode(fileId)}/vts/$vtsNumber/pgc/$pgcIndex.vob"
     }
 
+    fun virtualMenuUrl(fileId: String, vtsNumber: Int, menuPgcIndex: Int): String {
+        ensureStarted()
+        return "http://127.0.0.1:$PORT/iso/${Uri.encode(fileId)}/menu/$vtsNumber/$menuPgcIndex.vob"
+    }
+
     fun clearCache() {
         synchronized(cacheLock) {
             blockCache.clear()
@@ -165,6 +180,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
             isoStructureCache.clear()
             isoCatalogCache.clear()
             isoAllPgcsCache.clear()
+            isoMenusCache.clear()
             cacheLock.notifyAll()
         }
     }
@@ -183,6 +199,102 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
 
     suspend fun scanDiscCatalog(fileId: String): DvdDiscCatalog = withContext(Dispatchers.IO) {
         scanDiscCatalogBlocking(fileId)
+    }
+
+    suspend fun scanDiscMenus(fileId: String, primaryVts: Int? = null): DvdDiscMenus = withContext(Dispatchers.IO) {
+        scanDiscMenusBlocking(fileId, primaryVts)
+    }
+
+    private fun scanDiscMenusBlocking(fileId: String, primaryVts: Int?): DvdDiscMenus {
+        synchronized(cacheLock) {
+            isoMenusCache[fileId]?.let { return it }
+        }
+        val structure = scanIsoStructureBlocking(fileId)
+        val resolvedPrimaryVts = primaryVts ?: runCatching { scanDiscCatalogBlocking(fileId).primaryVts }.getOrNull()
+        _lastProxyStatus.value = "Scanning DVD menu screens & buttons…"
+
+        fun readSegments(segs: List<IsoVobSegment>, maxBytes: Long): ByteArray {
+            val total = segs.sumOf { it.byteLength }
+            if (total <= 0L || total > maxBytes) return ByteArray(0)
+            val baos = ByteArrayOutputStream(total.toInt())
+            for (seg in segs) {
+                val chunk = readIsoBytes(fileId, seg.byteOffset, seg.byteLength.toInt()) ?: continue
+                baos.write(chunk)
+            }
+            return baos.toByteArray()
+        }
+
+        var titleTable = emptyList<DvdTitlePointer>()
+        val allMenus = mutableListOf<DvdMenuPgc>()
+
+        if (structure.vmgIfo.isNotEmpty()) {
+            val vmgData = readSegments(structure.vmgIfo, 4L * 1024L * 1024L)
+            titleTable = DvdIfoParser.parseVmgTitleTable(vmgData)
+            val vmgVobTotal = structure.vmgMenuVob.sumOf { it.byteLength }
+            if (vmgVobTotal > 0L) {
+                allMenus.addAll(DvdIfoParser.parseMenuPgciUt(0, vmgData, vmgVobTotal))
+            }
+        }
+
+        val orderedVts = structure.menuVobsByVts.keys.sortedWith { a, b ->
+            when {
+                a == resolvedPrimaryVts -> -1
+                b == resolvedPrimaryVts -> 1
+                else -> a.compareTo(b)
+            }
+        }
+        for (vtsNum in orderedVts) {
+            val ifoSegs = structure.ifosByVts[vtsNum].orEmpty()
+            val vobSegs = structure.menuVobsByVts[vtsNum].orEmpty()
+            if (ifoSegs.isEmpty() || vobSegs.isEmpty()) continue
+            val ifoData = readSegments(ifoSegs, 4L * 1024L * 1024L)
+            val vobTotal = vobSegs.sumOf { it.byteLength }
+            allMenus.addAll(DvdIfoParser.parseMenuPgciUt(vtsNum, ifoData, vobTotal))
+        }
+
+        val chunkSize = 512L * 1024L
+        val maxProbeBytes = 4L * 1024L * 1024L
+        var scannedCount = 0
+        for (idx in allMenus.indices) {
+            if (scannedCount >= 24) break
+            val menu = allMenus[idx]
+            val menuVobSegs = if (menu.vtsNumber == 0) structure.vmgMenuVob else structure.menuVobsByVts[menu.vtsNumber].orEmpty()
+            if (menuVobSegs.isEmpty()) continue
+            val isoSlices = mapCellsToIsoSegments(menu.cells, menuVobSegs)
+            if (isoSlices.isEmpty()) continue
+            scannedCount += 1
+
+            var probed = 0L
+            for (slice in isoSlices) {
+                var offsetInSlice = 0L
+                while (offsetInSlice < slice.byteLength && probed < maxProbeBytes) {
+                    val take = minOf(chunkSize, minOf(slice.byteLength - offsetInSlice, maxProbeBytes - probed)).toInt()
+                    val alignedTake = (take / 2048) * 2048
+                    if (alignedTake < 2048) break
+                    val sample = readIsoBytes(fileId, slice.byteOffset + offsetInSlice, alignedTake) ?: break
+                    if (sample.isEmpty()) break
+                    val buttons = DvdIfoParser.parsePciButtons(sample, menu.frameHeight)
+                    if (buttons.isNotEmpty()) {
+                        allMenus[idx] = menu.copy(buttons = buttons)
+                        probed = maxProbeBytes
+                        break
+                    }
+                    offsetInSlice += alignedTake.toLong()
+                    probed += alignedTake.toLong()
+                }
+                if (probed >= maxProbeBytes) break
+            }
+        }
+
+        val startMenu = DvdIfoParser.pickStartMenu(allMenus, resolvedPrimaryVts)
+        val result = DvdDiscMenus(allMenus, titleTable, startMenu)
+        synchronized(cacheLock) {
+            if (activeCacheFileId == fileId || activeCacheFileId == null) {
+                isoMenusCache[fileId] = result
+            }
+        }
+        _lastProxyStatus.value = if (startMenu != null) "Menu ready (${allMenus.size} screens)" else "No DVD menu screens found"
+        return result
     }
 
     private fun scanDiscCatalogBlocking(fileId: String): DvdDiscCatalog {
@@ -298,6 +410,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
                 isoStructureCache.clear()
                 isoCatalogCache.clear()
                 isoAllPgcsCache.clear()
+                isoMenusCache.clear()
             }
             activeCacheFileId = fileId
         }
@@ -493,6 +606,11 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
 
                 if (rawTarget.startsWith("/hls")) {
                     handleHlsProxy(connId, socket, method, rawTarget, headers)
+                    return
+                }
+
+                extractMenuRoute(rawTarget)?.let { menuRoute ->
+                    handleIsoMenuVob(connId, socket, method, menuRoute, headers["range"])
                     return
                 }
 
@@ -960,6 +1078,26 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         return null
     }
 
+    private fun handleIsoMenuVob(
+        connId: Long,
+        socket: Socket,
+        method: String,
+        route: MenuRoute,
+        rawRangeHeader: String?
+    ) {
+        val structure = scanIsoStructureBlocking(route.fileId)
+        val menus = scanDiscMenusBlocking(route.fileId, null)
+        val menu = menus.menus.firstOrNull { it.vtsNumber == route.vtsNumber && it.menuPgcIndex == route.menuPgcIndex }
+        val vobSegs = if (route.vtsNumber == 0) structure.vmgMenuVob else structure.menuVobsByVts[route.vtsNumber].orEmpty()
+        if (menu == null || vobSegs.isEmpty()) {
+            writeSimpleResponse(socket.getOutputStream(), 404, "Menu Not Found")
+            return
+        }
+        val segments = mapCellsToIsoSegments(menu.cells, vobSegs)
+        val label = if (route.vtsNumber == 0) "VMG Menu ${route.menuPgcIndex}" else "VTS ${route.vtsNumber} Menu ${route.menuPgcIndex}"
+        serveIsoSegments(connId, socket, method, route.fileId, segments, rawRangeHeader, label)
+    }
+
     private fun handleIsoPgcVob(
         connId: Long,
         socket: Socket,
@@ -979,9 +1117,21 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         }
 
         val pgcSegments = mapCellsToIsoSegments(pgc.cells, title.segments)
+        serveIsoSegments(connId, socket, method, route.fileId, pgcSegments, rawRangeHeader, "VTS ${route.vtsNumber} PGC ${route.pgcIndex}")
+    }
+
+    private fun serveIsoSegments(
+        connId: Long,
+        socket: Socket,
+        method: String,
+        fileId: String,
+        pgcSegments: List<IsoVobSegment>,
+        rawRangeHeader: String?,
+        label: String
+    ) {
         val totalBytes = pgcSegments.sumOf { it.byteLength }
         if (totalBytes <= 0L) {
-            writeSimpleResponse(socket.getOutputStream(), 404, "Empty PGC")
+            writeSimpleResponse(socket.getOutputStream(), 404, "Empty VOB")
             return
         }
 
@@ -1003,7 +1153,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         )
 
         if (method == "HEAD") {
-            _lastProxyStatus.value = "VTS ${route.vtsNumber} PGC ${route.pgcIndex} HEAD (${formatBytes(totalBytes)})"
+            _lastProxyStatus.value = "$label HEAD (${formatBytes(totalBytes)})"
             return
         }
 
@@ -1017,7 +1167,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
                 while (pos <= isoEnd) {
                     val blockIdx = pos / BLOCK_SIZE
                     val offInBlock = (pos % BLOCK_SIZE).toInt()
-                    val block = getOrFetchBlock(route.fileId, blockIdx) ?: return
+                    val block = getOrFetchBlock(fileId, blockIdx) ?: return
                     if (offInBlock >= block.size) return
                     val copyLen = minOf(block.size - offInBlock, (isoEnd - pos + 1L).toInt())
                     out.write(block, offInBlock, copyLen)
@@ -1028,9 +1178,9 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
             return
         }
 
-        _lastProxyStatus.value = "Streaming VTS ${route.vtsNumber} PGC ${route.pgcIndex} (${formatBytes(totalBytes)})"
+        _lastProxyStatus.value = "Streaming $label (${formatBytes(totalBytes)})"
         val driveUrl =
-            "https://www.googleapis.com/drive/v3/files/${Uri.encode(route.fileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true"
+            "https://www.googleapis.com/drive/v3/files/${Uri.encode(fileId)}?alt=media&acknowledgeAbuse=true&supportsAllDrives=true"
         val buffer = ByteArray(64 * 1024)
         for ((isoStart, isoEnd) in slices) {
             var attempt = 0
@@ -1076,6 +1226,20 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
             }
         }
         out.flush()
+    }
+
+    private fun extractMenuRoute(rawTarget: String): MenuRoute? {
+        val parsed = runCatching { Uri.parse("http://localhost$rawTarget") }.getOrNull() ?: return null
+        val path = parsed.path ?: return null
+        if (!path.startsWith("/iso/")) return null
+        val parts = path.removePrefix("/iso/").split('/').filter { it.isNotEmpty() }
+        if (parts.size != 4 || !parts[1].equals("menu", true)) return null
+        val fileId = Uri.decode(parts[0])
+        val vtsNum = parts[2].toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        val menuFile = parts[3].lowercase(Locale.US)
+        if (!menuFile.endsWith(".vob")) return null
+        val menuIdx = menuFile.removeSuffix(".vob").toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        return if (fileId.isNotBlank()) MenuRoute(fileId, vtsNum, menuIdx) else null
     }
 
     private fun extractPgcRoute(rawTarget: String): PgcRoute? {
@@ -1350,23 +1514,34 @@ private class KotlinIsoDiscReader(
 
         val collected = HashMap<Int, MutableList<Pair<Int, List<LocalStreamProxy.IsoVobSegment>>>>()
         val ifos = HashMap<Int, List<LocalStreamProxy.IsoVobSegment>>()
+        val menuVobs = HashMap<Int, List<LocalStreamProxy.IsoVobSegment>>()
+        var vmgIfo = emptyList<LocalStreamProxy.IsoVobSegment>()
+        var vmgMenuVob = emptyList<LocalStreamProxy.IsoVobSegment>()
         for (entry in readUdfDir(videoTsFe)) {
             if (entry.isDir) continue
-            val vobMatch = VTS_REGEX.matchEntire(entry.name)
-            val ifoMatch = IFO_REGEX.matchEntire(entry.name)
-            if (vobMatch == null && ifoMatch == null) continue
+            val upper = entry.name.uppercase(Locale.US)
+            val vobMatch = VTS_REGEX.matchEntire(upper)
+            val ifoMatch = IFO_REGEX.matchEntire(upper)
+            val menuVobMatch = MENU_VOB_REGEX.matchEntire(upper)
+            val isVmgIfo = upper == "VIDEO_TS.IFO"
+            val isVmgVob = upper == "VIDEO_TS.VOB"
+            if (vobMatch == null && ifoMatch == null && menuVobMatch == null && !isVmgIfo && !isVmgVob) continue
             val fe = readUdfEntry(entry.icb, blockSize, ::partByteStart) ?: continue
-            val segs = fe.extents.map { LocalStreamProxy.IsoVobSegment(entry.name.uppercase(Locale.US), it.first, it.second) }
+            val segs = fe.extents.map { LocalStreamProxy.IsoVobSegment(upper, it.first, it.second) }
             if (segs.isEmpty()) continue
-            if (vobMatch != null) {
-                val vts = vobMatch.groupValues[1].toInt()
-                val part = vobMatch.groupValues[2].toInt()
-                collected.getOrPut(vts) { mutableListOf() }.add(part to segs)
-            } else if (ifoMatch != null) {
-                ifos[ifoMatch.groupValues[1].toInt()] = segs
+            when {
+                vobMatch != null -> {
+                    val vts = vobMatch.groupValues[1].toInt()
+                    val part = vobMatch.groupValues[2].toInt()
+                    collected.getOrPut(vts) { mutableListOf() }.add(part to segs)
+                }
+                ifoMatch != null -> ifos[ifoMatch.groupValues[1].toInt()] = segs
+                menuVobMatch != null -> menuVobs[menuVobMatch.groupValues[1].toInt()] = segs
+                isVmgIfo -> vmgIfo = segs
+                isVmgVob -> vmgMenuVob = segs
             }
         }
-        return LocalStreamProxy.IsoDiscStructure(buildTitleSets(collected), ifos)
+        return LocalStreamProxy.IsoDiscStructure(buildTitleSets(collected), ifos, menuVobs, vmgIfo, vmgMenuVob)
     }
 
     private fun readUdfEntry(
@@ -1540,17 +1715,23 @@ private class KotlinIsoDiscReader(
 
         val collected = HashMap<Int, MutableList<Pair<Int, List<LocalStreamProxy.IsoVobSegment>>>>()
         val ifos = HashMap<Int, List<LocalStreamProxy.IsoVobSegment>>()
+        val menuVobs = HashMap<Int, List<LocalStreamProxy.IsoVobSegment>>()
+        var vmgIfo = emptyList<LocalStreamProxy.IsoVobSegment>()
+        var vmgMenuVob = emptyList<LocalStreamProxy.IsoVobSegment>()
         for ((upper, segs) in byName) {
             val vobMatch = VTS_REGEX.matchEntire(upper)
             val ifoMatch = IFO_REGEX.matchEntire(upper)
-            if (vobMatch != null) {
-                collected.getOrPut(vobMatch.groupValues[1].toInt()) { mutableListOf() }
+            val menuVobMatch = MENU_VOB_REGEX.matchEntire(upper)
+            when {
+                vobMatch != null -> collected.getOrPut(vobMatch.groupValues[1].toInt()) { mutableListOf() }
                     .add(vobMatch.groupValues[2].toInt() to segs)
-            } else if (ifoMatch != null) {
-                ifos[ifoMatch.groupValues[1].toInt()] = segs
+                ifoMatch != null -> ifos[ifoMatch.groupValues[1].toInt()] = segs
+                menuVobMatch != null -> menuVobs[menuVobMatch.groupValues[1].toInt()] = segs
+                upper == "VIDEO_TS.IFO" -> vmgIfo = segs
+                upper == "VIDEO_TS.VOB" -> vmgMenuVob = segs
             }
         }
-        return LocalStreamProxy.IsoDiscStructure(buildTitleSets(collected), ifos)
+        return LocalStreamProxy.IsoDiscStructure(buildTitleSets(collected), ifos, menuVobs, vmgIfo, vmgMenuVob)
     }
 
     private fun readIsoDir(lba: Long, length: Long, blockSize: Long): List<IsoDirItem> {
@@ -1618,5 +1799,6 @@ private class KotlinIsoDiscReader(
         private const val SECTOR_SIZE = 2048L
         private val VTS_REGEX = Regex("""^VTS_(\d{2})_([1-9]\d*)\.VOB$""", RegexOption.IGNORE_CASE)
         private val IFO_REGEX = Regex("""^VTS_(\d{2})_0\.IFO$""", RegexOption.IGNORE_CASE)
+        private val MENU_VOB_REGEX = Regex("""^VTS_(\d{2})_0\.VOB$""", RegexOption.IGNORE_CASE)
     }
 }

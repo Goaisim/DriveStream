@@ -86,10 +86,333 @@ data class DvdDiscCatalog(
         get() = episodes.isEmpty() && extras.isEmpty() && playAllPgc == null
 }
 
+sealed class DvdMenuAction {
+    data class LinkMenuPgc(val pgcIndex: Int) : DvdMenuAction()
+    data class JumpVtsTitle(val titleNumber: Int) : DvdMenuAction()
+    data class JumpGlobalTitle(val titleNumber: Int) : DvdMenuAction()
+    data class JumpRootMenu(val vtsNumber: Int?) : DvdMenuAction()
+    data class LinkCell(val cellNumber: Int) : DvdMenuAction()
+    data class Unknown(val hex: String) : DvdMenuAction()
+}
+
+data class DvdMenuButton(
+    val index: Int,
+    val x1: Int,
+    val y1: Int,
+    val x2: Int,
+    val y2: Int,
+    val frameWidth: Int,
+    val frameHeight: Int,
+    val up: Int,
+    val down: Int,
+    val left: Int,
+    val right: Int,
+    val action: DvdMenuAction
+) {
+    val normX: Float get() = x1.toFloat() / maxOf(frameWidth, 1).toFloat()
+    val normY: Float get() = y1.toFloat() / maxOf(frameHeight, 1).toFloat()
+    val normW: Float get() = maxOf(x2 - x1, 1).toFloat() / maxOf(frameWidth, 1).toFloat()
+    val normH: Float get() = maxOf(y2 - y1, 1).toFloat() / maxOf(frameHeight, 1).toFloat()
+}
+
+data class DvdMenuPgc(
+    val vtsNumber: Int,
+    val menuPgcIndex: Int,
+    val entryId: Int,
+    val durationSeconds: Double,
+    val frameHeight: Int,
+    val cells: List<DvdCell>,
+    val totalBytes: Long,
+    val buttons: List<DvdMenuButton> = emptyList()
+) {
+    val id: String get() = "menu-$vtsNumber-$menuPgcIndex"
+    val menuType: Int get() = entryId and 0x0F
+    val isStartCandidate: Boolean get() = menuType == 0x02 || menuType == 0x03
+
+    val roleLabel: String
+        get() = when (menuType) {
+            0x02 -> "Title Menu"
+            0x03 -> "Root Menu"
+            0x04 -> "Subtitles Menu"
+            0x05 -> "Audio Menu"
+            0x06 -> "Angle Menu"
+            0x07 -> "Chapters Menu"
+            else -> if (vtsNumber == 0) "VMG Menu ${menuPgcIndex + 1}" else "Menu ${menuPgcIndex + 1}"
+        }
+
+    val formattedDuration: String get() = formatDuration(durationSeconds)
+}
+
+data class DvdTitlePointer(
+    val globalTitle: Int,
+    val vtsNumber: Int,
+    val vtsTitleNumber: Int
+)
+
+data class DvdDiscMenus(
+    val menus: List<DvdMenuPgc>,
+    val titleTable: List<DvdTitlePointer>,
+    val startMenu: DvdMenuPgc?
+) {
+    val isEmpty: Boolean get() = menus.isEmpty()
+}
+
 object DvdIfoParser {
     private const val SECTOR_SIZE = 2048L
     private const val MIN_PGC_SECONDS = 15.0
     private val SIGNATURE = "DVDVIDEO-VTS".toByteArray(Charsets.US_ASCII)
+    private val VMG_SIGNATURE = "DVDVIDEO-VMG".toByteArray(Charsets.US_ASCII)
+
+    fun parseVmgTitleTable(data: ByteArray): List<DvdTitlePointer> {
+        if (data.size < 0xC8) return emptyList()
+        for (i in VMG_SIGNATURE.indices) {
+            if (data[i] != VMG_SIGNATURE[i]) return emptyList()
+        }
+        val srptSector = readU32BE(data, 0xC4)
+        if (srptSector <= 0L) return emptyList()
+        val off = (srptSector * SECTOR_SIZE).toInt()
+        if (off < 0 || off + 8 > data.size) return emptyList()
+        val numTitles = minOf(readU16BE(data, off), 99)
+        return buildList {
+            for (i in 0 until numTitles) {
+                val entryOff = off + 8 + (i * 12)
+                if (entryOff + 12 > data.size) break
+                val vtsNum = readU8(data, entryOff + 6)
+                val vtsTitleNum = readU8(data, entryOff + 7)
+                if (vtsNum > 0 && vtsTitleNum > 0) {
+                    add(DvdTitlePointer(i + 1, vtsNum, vtsTitleNum))
+                }
+            }
+        }
+    }
+
+    fun parseMenuPgciUt(
+        vtsNumber: Int,
+        data: ByteArray,
+        menuVobTotalBytes: Long
+    ): List<DvdMenuPgc> {
+        if (data.size < 0x102 || menuVobTotalBytes <= 0L) return emptyList()
+        val expected = if (vtsNumber == 0) VMG_SIGNATURE else SIGNATURE
+        for (i in expected.indices) {
+            if (data[i] != expected[i]) return emptyList()
+        }
+
+        val ptrOffset = if (vtsNumber == 0) 0xC8 else 0xD0
+        val utSector = readU32BE(data, ptrOffset)
+        if (utSector <= 0L) return emptyList()
+        val utOffset = (utSector * SECTOR_SIZE).toInt()
+        if (utOffset < 0 || utOffset + 8 > data.size) return emptyList()
+
+        val vAtr = readU16BE(data, 0x100)
+        val frameHeight = if (((vAtr ushr 12) and 0x03) == 1) 576 else 480
+
+        val numLUs = readU16BE(data, utOffset)
+        if (numLUs <= 0 || numLUs > 32) return emptyList()
+
+        var chosenLuOffset: Int? = null
+        for (i in 0 until numLUs) {
+            val luEntry = utOffset + 8 + (i * 8)
+            if (luEntry + 8 > data.size) break
+            val b0 = readU8(data, luEntry)
+            val b1 = readU8(data, luEntry + 1)
+            val relOff = readU32BE(data, luEntry + 4).toInt()
+            val absOff = utOffset + relOff
+            if (relOff <= 0 || absOff + 8 > data.size) continue
+            if (chosenLuOffset == null) chosenLuOffset = absOff
+            if (b0 == 0x65 && b1 == 0x6E) {
+                chosenLuOffset = absOff
+                break
+            }
+        }
+        val luOffset = chosenLuOffset ?: return emptyList()
+
+        val numPgcs = minOf(readU16BE(data, luOffset), 256)
+        if (numPgcs <= 0) return emptyList()
+
+        val result = mutableListOf<DvdMenuPgc>()
+        for (i in 0 until numPgcs) {
+            val srpOff = luOffset + 8 + (i * 8)
+            if (srpOff + 8 > data.size) break
+            val entryId = readU8(data, srpOff)
+            val pgcRel = readU32BE(data, srpOff + 4).toInt()
+            val pgcStart = luOffset + pgcRel
+            if (pgcRel <= 0 || pgcStart + 0xEC > data.size) continue
+
+            val numCells = readU8(data, pgcStart + 0x03)
+            val durationSec = decodeBcdTime(data, pgcStart + 0x04)
+            val cellInfoOffset = readU16BE(data, pgcStart + 0xE8)
+            if (cellInfoOffset <= 0 || numCells <= 0) continue
+
+            val cellTableStart = pgcStart + cellInfoOffset
+            val cells = mutableListOf<DvdCell>()
+            var totalBytes = 0L
+            var runningSec = 0.0
+
+            for (c in 0 until numCells) {
+                val cOff = cellTableStart + (c * 24)
+                if (cOff + 24 > data.size) break
+                val cellDur = decodeBcdTime(data, cOff + 0x04)
+                val firstSector = readU32BE(data, cOff + 0x08)
+                val lastSector = readU32BE(data, cOff + 0x14)
+                if (lastSector < firstSector) continue
+
+                val rawByteStart = firstSector * SECTOR_SIZE
+                val rawByteEnd = minOf((lastSector + 1L) * SECTOR_SIZE, menuVobTotalBytes)
+                if (rawByteEnd <= rawByteStart) continue
+
+                val clampedLast = maxOf(firstSector, (rawByteEnd - 1L) / SECTOR_SIZE)
+                runningSec += maxOf(cellDur, 0.0)
+                totalBytes += rawByteEnd - rawByteStart
+                cells.add(DvdCell(c, firstSector, clampedLast, cellDur))
+            }
+
+            if (cells.isEmpty() || totalBytes <= 0L) continue
+            result.add(
+                DvdMenuPgc(
+                    vtsNumber = vtsNumber,
+                    menuPgcIndex = i,
+                    entryId = entryId,
+                    durationSeconds = if (durationSec > 0.0) durationSec else runningSec,
+                    frameHeight = frameHeight,
+                    cells = cells,
+                    totalBytes = totalBytes
+                )
+            )
+        }
+        return result
+    }
+
+    fun parsePciButtons(vobSample: ByteArray, defaultFrameHeight: Int = 480): List<DvdMenuButton> {
+        val packLen = 2048
+        val totalPacks = vobSample.size / packLen
+        for (p in 0 until totalPacks) {
+            val base = p * packLen
+            val packEnd = base + packLen
+            if (base + 0x2D > vobSample.size) break
+            if (readU8(vobSample, base) != 0x00 ||
+                readU8(vobSample, base + 1) != 0x00 ||
+                readU8(vobSample, base + 2) != 0x01 ||
+                readU8(vobSample, base + 3) != 0xBA
+            ) continue
+
+            var pos = base + 14 + (readU8(vobSample, base + 13) and 0x07)
+            if (pos + 6 <= packEnd &&
+                readU8(vobSample, pos) == 0x00 &&
+                readU8(vobSample, pos + 1) == 0x00 &&
+                readU8(vobSample, pos + 2) == 0x01 &&
+                readU8(vobSample, pos + 3) == 0xBB
+            ) {
+                pos += 6 + readU16BE(vobSample, pos + 4)
+            }
+
+            if (pos + 7 > packEnd ||
+                readU8(vobSample, pos) != 0x00 ||
+                readU8(vobSample, pos + 1) != 0x00 ||
+                readU8(vobSample, pos + 2) != 0x01 ||
+                readU8(vobSample, pos + 3) != 0xBF ||
+                readU8(vobSample, pos + 6) != 0x00
+            ) continue
+
+            val pciBase = pos + 7
+            if (pciBase + 0x8E > packEnd) continue
+            val hliSs = readU16BE(vobSample, pciBase + 0x60) and 0x03
+            if (hliSs == 0) continue
+
+            val btnOfn = readU8(vobSample, pciBase + 0x70)
+            val btnNs = minOf(readU8(vobSample, pciBase + 0x71) and 0x3F, 36)
+            if (btnNs == 0) continue
+
+            val buttons = mutableListOf<DvdMenuButton>()
+            for (i in 0 until btnNs) {
+                val bo = pciBase + 0x8E + (i * 18)
+                if (bo + 18 > packEnd) break
+
+                val b0 = readU8(vobSample, bo)
+                val b1 = readU8(vobSample, bo + 1)
+                val b2 = readU8(vobSample, bo + 2)
+                val b3 = readU8(vobSample, bo + 3)
+                val b4 = readU8(vobSample, bo + 4)
+                val b5 = readU8(vobSample, bo + 5)
+
+                val x1 = ((b0 and 0x3F) shl 4) or (b1 ushr 4)
+                val x2 = ((b1 and 0x03) shl 8) or b2
+                val y1 = ((b3 and 0x3F) shl 4) or (b4 ushr 4)
+                val y2 = ((b4 and 0x03) shl 8) or b5
+                if (x2 <= x1 || y2 <= y1 || x2 > 720 || y2 > 600) continue
+
+                val frameH = maxOf(defaultFrameHeight, if (y2 > 480) 576 else 480)
+                val up = readU8(vobSample, bo + 6) and 0x3F
+                val down = readU8(vobSample, bo + 7) and 0x3F
+                val left = readU8(vobSample, bo + 8) and 0x3F
+                val right = readU8(vobSample, bo + 9) and 0x3F
+                val cmd = IntArray(8) { readU8(vobSample, bo + 10 + it) }
+                buttons.add(
+                    DvdMenuButton(
+                        index = btnOfn + i + 1,
+                        x1 = x1,
+                        y1 = y1,
+                        x2 = x2,
+                        y2 = y2,
+                        frameWidth = 720,
+                        frameHeight = frameH,
+                        up = up,
+                        down = down,
+                        left = left,
+                        right = right,
+                        action = decodeVmCommand(cmd)
+                    )
+                )
+            }
+            if (buttons.isNotEmpty()) return buttons
+        }
+        return emptyList()
+    }
+
+    fun decodeVmCommand(bytes: IntArray): DvdMenuAction {
+        if (bytes.size != 8) return DvdMenuAction.Unknown("")
+        val b0 = bytes[0]
+        val b1 = bytes[1]
+        when {
+            b0 == 0x20 && b1 == 0x04 -> {
+                val pgcn = (bytes[6] shl 8) or bytes[7]
+                if (pgcn > 0) return DvdMenuAction.LinkMenuPgc(pgcn - 1)
+            }
+            b0 == 0x20 && b1 == 0x07 -> {
+                val cn = bytes[7]
+                if (cn > 0) return DvdMenuAction.LinkCell(cn)
+            }
+            b0 == 0x30 && b1 == 0x02 -> {
+                val tt = bytes[5]
+                if (tt > 0) return DvdMenuAction.JumpGlobalTitle(tt)
+            }
+            b0 == 0x30 && b1 == 0x03 -> {
+                val tt = bytes[5]
+                if (tt > 0) return DvdMenuAction.JumpVtsTitle(tt)
+            }
+            b0 == 0x30 && b1 == 0x06 -> {
+                val vts = bytes[4]
+                return DvdMenuAction.JumpRootMenu(if (vts > 0) vts else null)
+            }
+            b0 == 0x30 && b1 == 0x08 -> {
+                return DvdMenuAction.JumpRootMenu(null)
+            }
+        }
+        return DvdMenuAction.Unknown(bytes.joinToString(" ") { String.format(Locale.US, "%02X", it) })
+    }
+
+    fun pickStartMenu(menus: List<DvdMenuPgc>, primaryVts: Int?): DvdMenuPgc? {
+        val withButtons = menus.filter { it.buttons.isNotEmpty() && it.durationSeconds >= 1.0 }
+        if (primaryVts != null) {
+            withButtons.firstOrNull { it.vtsNumber == primaryVts && it.menuType == 0x03 }?.let { return it }
+        }
+        withButtons.firstOrNull { it.isStartCandidate }?.let { return it }
+        withButtons.firstOrNull()?.let { return it }
+        if (primaryVts != null) {
+            menus.firstOrNull { it.vtsNumber == primaryVts && it.menuType == 0x03 && it.durationSeconds >= 1.0 }?.let { return it }
+        }
+        menus.firstOrNull { it.isStartCandidate && it.durationSeconds >= 1.0 }?.let { return it }
+        return menus.firstOrNull { it.durationSeconds >= 1.0 } ?: menus.firstOrNull()
+    }
 
     fun parseVtsIfo(
         vtsNumber: Int,

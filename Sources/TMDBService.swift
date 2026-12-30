@@ -155,7 +155,7 @@ final class TMDBService {
         return lowered
     }
 
-    func parseFilename(_ filename: String, folderHint: String? = nil) -> ParsedMediaInfo {
+    func parseFilename(_ filename: String, folderHint: String? = nil, parentFolderNames: [String] = []) -> ParsedMediaInfo {
         let lastComponent = (filename as NSString).lastPathComponent
         let baseName = (lastComponent as NSString).deletingPathExtension
 
@@ -166,9 +166,12 @@ final class TMDBService {
         ]
 
         let validFolderHint: String? = {
+            if let fromChain = firstNonGenericAncestor(parentFolderNames) {
+                return cleanTitle(fromChain)
+            }
             guard let folderHint else { return nil }
             let trimmed = folderHint.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty || isSeasonFolderName(trimmed) {
+            if trimmed.isEmpty || isGenericContainerFolder(trimmed) {
                 return nil
             }
             return cleanTitle(trimmed)
@@ -186,7 +189,7 @@ final class TMDBService {
 
                 let rawPrefix = String(baseName[..<fullRange.lowerBound])
                 var cleanedTitle = cleanTitle(rawPrefix)
-                if isSeasonFolderName(cleanedTitle) {
+                if isGenericContainerFolder(cleanedTitle) || isGenericMediaQuery(cleanedTitle) {
                     cleanedTitle = ""
                 }
                 if cleanedTitle.isEmpty, let validFolderHint, !validFolderHint.isEmpty {
@@ -206,7 +209,11 @@ final class TMDBService {
         }
 
         if (lastComponent as NSString).pathExtension.lowercased() == "iso",
-           let discParsed = parseIsoDiscFilename(baseName: baseName, validFolderHint: validFolderHint) {
+           let discParsed = parseIsoDiscFilename(
+               baseName: baseName,
+               validFolderHint: validFolderHint,
+               parentFolderNames: parentFolderNames
+           ) {
             return discParsed
         }
 
@@ -215,7 +222,7 @@ final class TMDBService {
         if cleaned.isEmpty {
             cleaned = cleanTitle(baseName)
         }
-        if isSeasonFolderName(cleaned) {
+        if isGenericContainerFolder(cleaned) {
             cleaned = ""
         }
         let resolved = cleaned.isEmpty ? (validFolderHint ?? baseName) : normalizedDisplayCase(cleaned)
@@ -228,73 +235,182 @@ final class TMDBService {
         )
     }
 
-    private func parseIsoDiscFilename(baseName: String, validFolderHint: String?) -> ParsedMediaInfo? {
+    private func parseIsoDiscFilename(
+        baseName: String,
+        validFolderHint: String?,
+        parentFolderNames: [String]
+    ) -> ParsedMediaInfo? {
         let spaced = baseName
             .replacingOccurrences(of: ".", with: " ")
             .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let discSpecs: [(pattern: String, kind: String)] = [
-            (#"(?i)(?<![A-Za-z0-9])(?:Season|S)\s*(\d{1,2})[\s\-–—]*(?:Disc|Disk|D)\s*(\d{1,2})(?![A-Za-z0-9])"#, "season_disc"),
-            (#"(?i)(?<![A-Za-z0-9])Vol(?:ume)?\s*(\d{1,2})[\s\-–—]*(?:Disc|Disk|D)\s*(\d{1,2})(?![A-Za-z0-9])"#, "vol_disc"),
-            (#"(?i)(?<![A-Za-z0-9])(?:Disc|Disk)\s*(\d{1,2})(?![A-Za-z0-9])"#, "disc"),
-            (#"(?i)(?<![A-Za-z0-9])(?:Season|S)\s*(\d{1,2})(?![A-Za-z0-9])"#, "season"),
-            (#"(?i)(?<![A-Za-z0-9])Vol(?:ume)?\s*(\d{1,2})(?![A-Za-z0-9])"#, "vol")
+        let combined = ([spaced] + parentFolderNames).joined(separator: " ")
+        let hasTvDiscKeyword = combined.range(
+            of: #"(?i)\b(?:season\s*\d+|s\d{1,2}|series\s*\d+|vol(?:ume)?\.?\s*\d+|disc\s*\d+|disk\s*\d+|dvd\s*\d+|complete\s+series)\b"#,
+            options: .regularExpression
+        ) != nil
+        let hasPartWithContext = spaced.range(of: #"(?i)\bpart\s*\d+\b"#, options: .regularExpression) != nil &&
+            combined.range(of: #"(?i)\b(?:season|dvd|disc|disk|series|tv)\b"#, options: .regularExpression) != nil
+        let isTvDisc = hasTvDiscKeyword || hasPartWithContext
+        guard isTvDisc else { return nil }
+
+        let season = firstIntMatch(in: spaced, pattern: #"(?i)(?<![A-Za-z0-9])(?:season|series)\s*(\d{1,2})(?![A-Za-z0-9])"#)
+            ?? firstIntMatch(in: spaced, pattern: #"(?i)(?<![A-Za-z0-9])s(\d{1,2})(?!\s*e\d|[A-Za-z0-9])"#)
+            ?? parentFolderNames.compactMap { parent -> Int? in
+                firstIntMatch(in: parent, pattern: #"(?i)(?<![A-Za-z0-9])(?:season|series)\s*(\d{1,2})(?![A-Za-z0-9])"#)
+                    ?? firstIntMatch(in: parent, pattern: #"(?i)^\s*s(\d{1,2})\s*$"#)
+            }.first
+
+        let vol = firstIntMatch(in: spaced, pattern: #"(?i)(?<![A-Za-z0-9])vol(?:ume)?\.?\s*(\d{1,2})(?![A-Za-z0-9])"#)
+        let disc = firstIntMatch(in: spaced, pattern: #"(?i)(?<![A-Za-z0-9])(?:disc|disk|dvd)\s*(\d{1,2})(?![A-Za-z0-9])"#)
+            ?? firstIntMatch(in: spaced, pattern: #"(?i)(?<![A-Za-z0-9])part\s*(\d{1,2})(?![A-Za-z0-9])"#)
+            ?? firstIntMatch(in: spaced, pattern: #"(?i)(?<![A-Za-z0-9])d(\d{1,2})(?![A-Za-z0-9])"#)
+
+        let discLabel: String?
+        if let season, let disc {
+            discLabel = String(format: "S%02d • Disc %d", season, disc)
+        } else if let season {
+            discLabel = String(format: "S%02d • Season %d", season, season)
+        } else if let vol, let disc {
+            discLabel = "Vol \(vol) • Disc \(disc)"
+        } else if let disc {
+            discLabel = "Disc \(disc)"
+        } else if let vol {
+            discLabel = "Vol \(vol)"
+        } else {
+            discLabel = nil
+        }
+
+        // Strip disc/season/format tokens to isolate candidate show title.
+        var candidate = spaced
+        let isoStripPatterns = [
+            #"\[[^\]]*\]"#,
+            #"\((?:19|20)\d{2}\)"#,
+            #"(?i)\b(?:season|series)\s*\d{1,2}\b"#,
+            #"(?i)\bs\d{1,2}(?!e\d)\b"#,
+            #"(?i)\b(?:disc|disk|part|dvd|vol|volume)\s*\.?\s*\d{1,2}\b"#,
+            #"(?i)\bd\d{1,2}\b"#,
+            #"(?i)\b(?:complete\s+series|dvd|iso|ntsc|pal|r[0-6]|region\s*[0-6]|widescreen|fullscreen|ws|fs|unrated|extended|remux|rip|dvdrip|video|title)\b"#
         ]
+        for pat in isoStripPatterns {
+            candidate = candidate.replacingOccurrences(of: pat, with: " ", options: .regularExpression)
+        }
+        candidate = cleanTitle(candidate)
 
-        for spec in discSpecs {
-            guard let regex = try? NSRegularExpression(pattern: spec.pattern),
-                  let match = regex.firstMatch(in: spaced, range: NSRange(spaced.startIndex..., in: spaced)),
-                  let fullRange = Range(match.range(at: 0), in: spaced),
-                  let firstRange = Range(match.range(at: 1), in: spaced),
-                  let firstNum = Int(spaced[firstRange]) else {
-                continue
-            }
+        if isGenericMediaQuery(candidate) || isGenericContainerFolder(candidate) {
+            candidate = firstNonGenericAncestor(parentFolderNames).map { cleanTitle($0) }
+                ?? validFolderHint
+                ?? ""
+        }
+        if candidate.isEmpty {
+            candidate = validFolderHint ?? cleanTitle(spaced)
+        }
 
-            let secondNum: Int? = (match.numberOfRanges >= 3)
-                ? Range(match.range(at: 2), in: spaced).flatMap { Int(spaced[$0]) }
-                : nil
+        return ParsedMediaInfo(
+            title: normalizedDisplayCase(candidate),
+            season: season,
+            episode: nil,
+            year: extractReleaseYear(spaced).year,
+            isMovie: false,
+            discLabel: discLabel
+        )
+    }
 
-            let season: Int?
-            let discLabel: String
-            switch spec.kind {
-            case "season_disc":
-                season = firstNum
-                discLabel = secondNum.map { "Season \(firstNum) • Disc \($0)" } ?? "Season \(firstNum)"
-            case "vol_disc":
-                season = nil
-                discLabel = secondNum.map { "Vol \(firstNum) • Disc \($0)" } ?? "Vol \(firstNum)"
-            case "disc":
-                season = nil
-                discLabel = "Disc \(firstNum)"
-            case "season":
-                season = firstNum
-                discLabel = "Season \(firstNum)"
-            default:
-                season = nil
-                discLabel = "Vol \(firstNum)"
-            }
+    private func firstIntMatch(in text: String, pattern: String) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges >= 2,
+              let range = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return Int(text[range])
+    }
 
-            let rawPrefix = String(spaced[..<fullRange.lowerBound])
-            var cleanedTitle = cleanTitle(rawPrefix)
-            if isSeasonFolderName(cleanedTitle) {
-                cleanedTitle = ""
+    private func firstNonGenericAncestor(_ parents: [String]) -> String? {
+        for raw in parents {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || isGenericContainerFolder(trimmed) { continue }
+            let cleaned = cleanTitle(trimmed)
+            if !cleaned.isEmpty && !isGenericMediaQuery(cleaned) {
+                return trimmed
             }
-            if cleanedTitle.isEmpty, let validFolderHint, !validFolderHint.isEmpty {
-                cleanedTitle = validFolderHint
-            }
-            if cleanedTitle.isEmpty {
-                cleanedTitle = cleanTitle(spaced)
-            }
-            return ParsedMediaInfo(
-                title: normalizedDisplayCase(cleanedTitle),
-                season: season,
-                episode: nil,
-                year: extractReleaseYear(rawPrefix).year,
-                isMovie: false,
-                discLabel: discLabel
-            )
         }
         return nil
+    }
+
+    private func isGenericContainerFolder(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let exact: Set<String> = [
+            "my drive", "drive", "tv", "tv shows", "shows", "shows and movies",
+            "series", "videos", "movies", "media", "isos", "iso", "dvd", "dvds",
+            "specials", "extras", "video_ts"
+        ]
+        if exact.contains(lower) { return true }
+        return lower.range(
+            of: #"^(?:season(?:\s+.*|\d+)?|s\s*\d+|series\s*\d+|disc\s*\d+|disk\s*\d+|dvd(?:\s*\d+)?|part\s*\d+|vol(?:ume)?\.?\s*\d+)$"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
+    func isGenericMediaQuery(_ query: String) -> Bool {
+        let normalized = normalizedShowKey(query)
+        if normalized.count < 2 { return true }
+        if normalized.allSatisfy({ $0.isNumber || $0.isWhitespace }) { return true }
+        let genericTokens: Set<String> = [
+            "part", "disc", "disk", "dvd", "season", "s", "series", "vol", "volume",
+            "video", "rip", "title", "iso", "ntsc", "pal", "r1", "r2", "r3", "r4",
+            "ws", "fs", "full", "wide", "widescreen", "fullscreen", "d", "complete"
+        ]
+        let words = normalized.split(separator: " ").map(String.init)
+        return words.allSatisfy { word in
+            genericTokens.contains(word)
+                || word.allSatisfy(\.isNumber)
+                || word.range(of: #"^[sd]\d{1,2}$"#, options: .regularExpression) != nil
+        }
+    }
+
+    private func significantMatchWords(_ text: String) -> Set<String> {
+        let stop: Set<String> = [
+            "the", "a", "an", "of", "and", "to", "in", "on", "for", "at", "by",
+            "part", "disc", "disk", "dvd", "season", "series", "vol", "volume",
+            "iso", "ntsc", "pal", "video", "rip", "title", "movies", "shows",
+            "one", "two", "three", "four", "ii", "iii", "iv", "complete", "edition"
+        ]
+        let norm = normalizedShowKey(
+            text.replacingOccurrences(of: ".", with: " ")
+                .replacingOccurrences(of: "_", with: " ")
+        )
+        return Set(
+            norm.split(separator: " ")
+                .map(String.init)
+                .filter { $0.count >= 2 && !stop.contains($0) && !$0.allSatisfy(\.isNumber) }
+        )
+    }
+
+    private func invalidateStaleIsoCacheIfNeeded(for file: DriveFile, showKey: String) {
+        guard file.isIso, cache.manualBindings[showKey] == nil else { return }
+        let contextText = ([file.name] + (file.parentFolderNames ?? [])).joined(separator: " ")
+        let contextWords = significantMatchWords(contextText)
+        guard !contextWords.isEmpty else { return }
+
+        var dirty = false
+        let baseName = ((file.name as NSString).lastPathComponent as NSString).deletingPathExtension
+        let keysToCheck = Set([showKey, normalizedShowKey(baseName.replacingOccurrences(of: "_", with: " "))])
+        for key in keysToCheck where cache.manualBindings[key] == nil {
+            if let cached = cache.shows[key] {
+                let cachedWords = significantMatchWords(cached.name)
+                if !cachedWords.isEmpty && cachedWords.isDisjoint(with: contextWords) {
+                    cache.shows.removeValue(forKey: key)
+                    dirty = true
+                }
+            }
+        }
+        if dirty {
+            saveCache()
+        }
     }
 
     private func normalizedDisplayCase(_ text: String) -> String {
@@ -309,15 +425,19 @@ final class TMDBService {
     }
 
     func metadata(for file: DriveFile) async -> TMDBMetadata {
-        let parsed = parseFilename(file.name, folderHint: file.folderName)
+        let parsed = parseFilename(file.name, folderHint: file.folderName, parentFolderNames: file.parentFolderNames ?? [])
         let driveThumb = file.thumbnailLink.flatMap(URL.init(string:))
         let showKey = normalizedShowKey(parsed.title)
 
+        invalidateStaleIsoCacheIfNeeded(for: file, showKey: showKey)
+
+        let allowMovieFallback = !(file.isIso && !parsed.isMovie)
         let show = await resolveShow(
             query: parsed.title,
             showKey: showKey,
             isMovie: parsed.isMovie,
-            year: parsed.year
+            year: parsed.year,
+            allowMovieFallback: allowMovieFallback
         )
         if let show {
             var episodeTitle: String? = parsed.episodeCode
@@ -532,9 +652,10 @@ final class TMDBService {
         query: String,
         showKey: String,
         isMovie: Bool = false,
-        year: Int? = nil
+        year: Int? = nil,
+        allowMovieFallback: Bool = true
     ) async -> CachedShow? {
-        guard !showKey.isEmpty else { return nil }
+        guard !showKey.isEmpty, !isGenericMediaQuery(query) else { return nil }
         if let bound = cache.manualBindings[showKey] {
             return bound
         }
@@ -558,8 +679,10 @@ final class TMDBService {
             } else {
                 if let show = await resolveTVShow(query: query) {
                     resolved = show
-                } else {
+                } else if allowMovieFallback {
                     resolved = await resolveMovie(query: query, year: year)
+                } else {
+                    resolved = nil
                 }
             }
 

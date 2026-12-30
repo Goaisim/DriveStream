@@ -149,7 +149,11 @@ final class LibraryViewModel: ObservableObject {
             let initialItems = files.map { file in
                 MediaItem(
                     file: file,
-                    parsed: TMDBService.shared.parseFilename(file.name, folderHint: file.folderName),
+                    parsed: TMDBService.shared.parseFilename(
+                        file.name,
+                        folderHint: file.folderName,
+                        parentFolderNames: file.parentFolderNames ?? []
+                    ),
                     metadata: nil
                 )
             }
@@ -1019,6 +1023,13 @@ private struct ShowCard: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            if group.items.count == 1, let single = group.items.first, single.isIso {
+                Text(single.discLabel.map { "\($0) • DVD ISO" } ?? "DVD ISO")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Color.orange)
+                    .lineLimit(1)
+            }
         }
     }
 }
@@ -1151,9 +1162,9 @@ private struct EpisodeRow: View {
                             .clipShape(Capsule())
                     }
                     if let code = item.episodeCode ?? item.discLabel {
-                        Text(code)
+                        Text(item.isIso && item.episodeCode == nil ? "\(code) • DVD ISO" : code)
                             .font(.caption.bold())
-                            .foregroundStyle(.blue)
+                            .foregroundStyle(item.isIso ? Color.orange : Color.blue)
                     }
                     if let size = item.file.formattedSize {
                         Text(size)
@@ -1334,6 +1345,7 @@ private struct SettingsView: View {
     @Binding var folderID: String
     let onSaveOrChange: () -> Void
 
+    @AppStorage("dvd_open_to_start_menu") private var openDvdToStartMenu = false
     @ObservedObject private var soulseek = SoulseekService.shared
     @State private var draftFolderID = ""
     @State private var draftPeerHost = ""
@@ -1458,6 +1470,14 @@ private struct SettingsView: View {
                     Text("Soulseek PC Bridge (:5031)")
                 } footer: {
                     Text("Connects to drive_uploader_bridge.py on your PC and syncs the bridge IP to your Fire TV / Shield.")
+                }
+
+                Section {
+                    Toggle("Open DVD ISOs Directly to Start Menu", isOn: $openDvdToStartMenu)
+                } header: {
+                    Text("DVD Playback")
+                } footer: {
+                    Text("When off, tapping a DVD ISO opens the Disc Home episode list first.")
                 }
 
                 Section {

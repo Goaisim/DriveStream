@@ -268,14 +268,19 @@ class MetadataService private constructor(context: Context) {
         return isSeasonFolderName(title.trim())
     }
 
-    fun parseFilename(filename: String, folderHint: String? = null): ParsedMediaInfo {
+    fun parseFilename(
+        filename: String,
+        folderHint: String? = null,
+        parentFolderNames: List<String> = emptyList()
+    ): ParsedMediaInfo {
         val lastComponent = filename.substringAfterLast('/').substringAfterLast('\\')
         val dotIndex = lastComponent.lastIndexOf('.')
         val baseName = if (dotIndex > 0) lastComponent.substring(0, dotIndex) else lastComponent
 
-        val validFolderHint = folderHint?.trim()?.let { trimmed ->
-            if (trimmed.isEmpty() || isSeasonFolderName(trimmed)) null else cleanTitle(trimmed)
-        }
+        val validFolderHint = firstNonGenericAncestor(parentFolderNames)?.let { cleanTitle(it) }
+            ?: folderHint?.trim()?.let { trimmed ->
+                if (trimmed.isEmpty() || isGenericContainerFolder(trimmed)) null else cleanTitle(trimmed)
+            }
 
         for (pattern in EPISODE_PATTERNS) {
             val match = pattern.find(baseName) ?: continue
@@ -283,7 +288,7 @@ class MetadataService private constructor(context: Context) {
             val episode = match.groupValues.getOrNull(2)?.toIntOrNull() ?: continue
             val rawPrefix = baseName.substring(0, match.range.first)
             var cleanedTitle = cleanTitle(rawPrefix)
-            if (isSeasonFolderName(cleanedTitle)) cleanedTitle = ""
+            if (isGenericContainerFolder(cleanedTitle) || isGenericMediaQuery(cleanedTitle)) cleanedTitle = ""
             if (cleanedTitle.isEmpty() && !validFolderHint.isNullOrEmpty()) {
                 cleanedTitle = validFolderHint
             }
@@ -301,13 +306,13 @@ class MetadataService private constructor(context: Context) {
 
         val isIsoFile = dotIndex > 0 && lastComponent.substring(dotIndex + 1).equals("iso", ignoreCase = true)
         if (isIsoFile) {
-            parseIsoDiscFilename(baseName, validFolderHint)?.let { return it }
+            parseIsoDiscFilename(baseName, validFolderHint, parentFolderNames)?.let { return it }
         }
 
         val (year, titleWithoutYear) = extractReleaseYear(baseName)
         var cleaned = cleanTitle(titleWithoutYear)
         if (cleaned.isEmpty()) cleaned = cleanTitle(baseName)
-        if (isSeasonFolderName(cleaned)) cleaned = ""
+        if (isGenericContainerFolder(cleaned)) cleaned = ""
         val resolved = if (cleaned.isEmpty()) (validFolderHint ?: baseName) else normalizedDisplayCase(cleaned)
         return ParsedMediaInfo(
             title = resolved,
@@ -318,39 +323,125 @@ class MetadataService private constructor(context: Context) {
         )
     }
 
-    private fun parseIsoDiscFilename(baseName: String, validFolderHint: String?): ParsedMediaInfo? {
-        val spaced = baseName.replace('.', ' ').replace('_', ' ')
-        for ((pattern, kind) in ISO_DISC_PATTERNS) {
-            val match = pattern.find(spaced) ?: continue
-            val firstNum = match.groupValues.getOrNull(1)?.toIntOrNull() ?: continue
-            val secondNum = match.groupValues.getOrNull(2)?.toIntOrNull()
-            val (season, discLabel) = when (kind) {
-                "season_disc" -> firstNum to if (secondNum != null) "Season $firstNum • Disc $secondNum" else "Season $firstNum"
-                "vol_disc" -> null to if (secondNum != null) "Vol $firstNum • Disc $secondNum" else "Vol $firstNum"
-                "disc" -> null to "Disc $firstNum"
-                "season" -> firstNum to "Season $firstNum"
-                else -> null to "Vol $firstNum"
+    private fun parseIsoDiscFilename(
+        baseName: String,
+        validFolderHint: String?,
+        parentFolderNames: List<String>
+    ): ParsedMediaInfo? {
+        val spaced = baseName
+            .replace('.', ' ')
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+        val combined = (listOf(spaced) + parentFolderNames).joinToString(" ")
+        val hasTvDiscKeyword = TV_DISC_KEYWORD_REGEX.containsMatchIn(combined)
+        val hasPartWithContext = PART_REGEX.containsMatchIn(spaced) && PART_CONTEXT_REGEX.containsMatchIn(combined)
+        if (!hasTvDiscKeyword && !hasPartWithContext) return null
+
+        val season = SEASON_NUM_REGEX.find(spaced)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: SHORT_SEASON_REGEX.find(spaced)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: parentFolderNames.firstNotNullOfOrNull { parent ->
+                SEASON_NUM_REGEX.find(parent)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: PARENT_SHORT_SEASON_REGEX.find(parent)?.groupValues?.getOrNull(1)?.toIntOrNull()
             }
 
-            val rawPrefix = spaced.substring(0, match.range.first)
-            var cleanedTitle = cleanTitle(rawPrefix)
-            if (isSeasonFolderName(cleanedTitle)) cleanedTitle = ""
-            if (cleanedTitle.isEmpty() && !validFolderHint.isNullOrEmpty()) {
-                cleanedTitle = validFolderHint
-            }
-            if (cleanedTitle.isEmpty()) {
-                cleanedTitle = cleanTitle(spaced)
-            }
-            return ParsedMediaInfo(
-                title = normalizedDisplayCase(cleanedTitle),
-                season = season,
-                episode = null,
-                year = extractReleaseYear(rawPrefix).first,
-                isMovie = false,
-                discLabel = discLabel
-            )
+        val vol = VOL_NUM_REGEX.find(spaced)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val disc = DISC_NUM_REGEX.find(spaced)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: PART_NUM_REGEX.find(spaced)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: SHORT_DISC_REGEX.find(spaced)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+        val discLabel = when {
+            season != null && disc != null -> String.format(Locale.US, "S%02d • Disc %d", season, disc)
+            season != null -> String.format(Locale.US, "S%02d • Season %d", season, season)
+            vol != null && disc != null -> "Vol $vol • Disc $disc"
+            disc != null -> "Disc $disc"
+            vol != null -> "Vol $vol"
+            else -> null
+        }
+
+        var candidate = spaced
+        for (pat in ISO_STRIP_PATTERNS) {
+            candidate = candidate.replace(pat, " ")
+        }
+        candidate = cleanTitle(candidate)
+
+        if (isGenericMediaQuery(candidate) || isGenericContainerFolder(candidate)) {
+            candidate = firstNonGenericAncestor(parentFolderNames)?.let { cleanTitle(it) }
+                ?: validFolderHint
+                ?: ""
+        }
+        if (candidate.isEmpty()) {
+            candidate = validFolderHint ?: cleanTitle(spaced)
+        }
+
+        return ParsedMediaInfo(
+            title = normalizedDisplayCase(candidate),
+            season = season,
+            episode = null,
+            year = extractReleaseYear(spaced).first,
+            isMovie = false,
+            discLabel = discLabel
+        )
+    }
+
+    private fun firstNonGenericAncestor(parents: List<String>): String? {
+        for (raw in parents) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || isGenericContainerFolder(trimmed)) continue
+            val cleaned = cleanTitle(trimmed)
+            if (cleaned.isNotEmpty() && !isGenericMediaQuery(cleaned)) return trimmed
         }
         return null
+    }
+
+    private fun isGenericContainerFolder(name: String): Boolean {
+        val lower = name.trim().lowercase(Locale.US)
+        if (lower in GENERIC_CONTAINER_EXACT) return true
+        return GENERIC_CONTAINER_REGEX.matches(lower)
+    }
+
+    fun isGenericMediaQuery(query: String): Boolean {
+        val normalized = normalizedShowKey(query)
+        if (normalized.length < 2) return true
+        if (normalized.all { it.isDigit() || it.isWhitespace() }) return true
+        val words = normalized.split(' ').filter { it.isNotEmpty() }
+        return words.all { word ->
+            word in GENERIC_QUERY_TOKENS ||
+                word.all { it.isDigit() } ||
+                SHORT_SD_TOKEN_REGEX.matches(word)
+        }
+    }
+
+    private fun significantMatchWords(text: String): Set<String> {
+        val norm = normalizedShowKey(text.replace('.', ' ').replace('_', ' '))
+        return norm.split(' ')
+            .filter { it.length >= 2 && it !in MATCH_STOP_WORDS && it.any { ch -> !ch.isDigit() } }
+            .toSet()
+    }
+
+    private fun invalidateStaleIsoCacheIfNeeded(file: DriveFile, showKey: String) {
+        if (!file.isIso) return
+        val contextWords = significantMatchWords((listOf(file.name) + file.parentFolderNames).joinToString(" "))
+        if (contextWords.isEmpty()) return
+
+        val last = file.name.substringAfterLast('/').substringAfterLast('\\')
+        val baseName = last.substringBeforeLast('.')
+        val keysToCheck = setOf(showKey, normalizedShowKey(baseName.replace('_', ' ')))
+        var dirty = false
+        synchronized(cacheLock) {
+            for (key in keysToCheck) {
+                if (manualBindings.containsKey(key)) continue
+                val cached = showsCache[key] ?: continue
+                val cachedWords = significantMatchWords(cached.name)
+                if (cachedWords.isNotEmpty() && cachedWords.none { it in contextWords }) {
+                    showsCache.remove(key)
+                    dirty = true
+                }
+            }
+            if (dirty) saveCacheLocked()
+        }
     }
 
     private fun normalizedDisplayCase(text: String): String {
@@ -363,15 +454,19 @@ class MetadataService private constructor(context: Context) {
     }
 
     suspend fun metadata(file: DriveFile): ShowMetadata {
-        val parsed = parseFilename(file.name, file.folderName)
+        val parsed = parseFilename(file.name, file.folderName, file.parentFolderNames)
         val driveThumb = file.thumbnailLink
         val showKey = normalizedShowKey(parsed.title)
 
+        invalidateStaleIsoCacheIfNeeded(file, showKey)
+
+        val allowMovieFallback = !(file.isIso && !parsed.isMovie)
         val show = resolveShow(
             query = parsed.title,
             showKey = showKey,
             isMovie = parsed.isMovie,
-            year = parsed.year
+            year = parsed.year,
+            allowMovieFallback = allowMovieFallback
         )
         if (show != null) {
             var episodeTitle = parsed.episodeCode
@@ -590,9 +685,10 @@ class MetadataService private constructor(context: Context) {
         query: String,
         showKey: String,
         isMovie: Boolean = false,
-        year: Int? = null
+        year: Int? = null,
+        allowMovieFallback: Boolean = true
     ): CachedShow? {
-        if (showKey.isEmpty()) return null
+        if (showKey.isEmpty() || isGenericMediaQuery(query)) return null
         synchronized(cacheLock) {
             manualBindings[showKey]?.let { return it }
             showsCache[showKey]?.let { return it }
@@ -622,7 +718,7 @@ class MetadataService private constructor(context: Context) {
                 if (isMovie) {
                     resolveMovie(query, year) ?: resolveTvShow(query)
                 } else {
-                    resolveTvShow(query) ?: resolveMovie(query, year)
+                    resolveTvShow(query) ?: if (allowMovieFallback) resolveMovie(query, year) else null
                 }
             }
             if (resolved != null) {
@@ -1087,12 +1183,48 @@ class MetadataService private constructor(context: Context) {
             Regex("""(?<![A-Za-z0-9])Season\s*(\d{1,2})\s*(?:Episode|Ep\.?)\s*(\d{1,3})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
         )
 
-        private val ISO_DISC_PATTERNS = listOf(
-            Regex("""(?<![A-Za-z0-9])(?:Season|S)\s*(\d{1,2})[\s\-–—]*(?:Disc|Disk|D)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "season_disc",
-            Regex("""(?<![A-Za-z0-9])Vol(?:ume)?\s*(\d{1,2})[\s\-–—]*(?:Disc|Disk|D)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "vol_disc",
-            Regex("""(?<![A-Za-z0-9])(?:Disc|Disk)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "disc",
-            Regex("""(?<![A-Za-z0-9])(?:Season|S)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "season",
-            Regex("""(?<![A-Za-z0-9])Vol(?:ume)?\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE) to "vol"
+        private val TV_DISC_KEYWORD_REGEX = Regex(
+            """\b(?:season\s*\d+|s\d{1,2}|series\s*\d+|vol(?:ume)?\.?\s*\d+|disc\s*\d+|disk\s*\d+|dvd\s*\d+|complete\s+series)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val PART_REGEX = Regex("""\bpart\s*\d+\b""", RegexOption.IGNORE_CASE)
+        private val PART_CONTEXT_REGEX = Regex("""\b(?:season|dvd|disc|disk|series|tv)\b""", RegexOption.IGNORE_CASE)
+        private val SEASON_NUM_REGEX = Regex("""(?<![A-Za-z0-9])(?:season|series)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+        private val SHORT_SEASON_REGEX = Regex("""(?<![A-Za-z0-9])s(\d{1,2})(?!\s*e\d|[A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+        private val PARENT_SHORT_SEASON_REGEX = Regex("""^\s*s(\d{1,2})\s*$""", RegexOption.IGNORE_CASE)
+        private val VOL_NUM_REGEX = Regex("""(?<![A-Za-z0-9])vol(?:ume)?\.?\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+        private val DISC_NUM_REGEX = Regex("""(?<![A-Za-z0-9])(?:disc|disk|dvd)\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+        private val PART_NUM_REGEX = Regex("""(?<![A-Za-z0-9])part\s*(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+        private val SHORT_DISC_REGEX = Regex("""(?<![A-Za-z0-9])d(\d{1,2})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
+        private val ISO_STRIP_PATTERNS = listOf(
+            Regex("""\[[^\]]*]"""),
+            Regex("""\((?:19|20)\d{2}\)"""),
+            Regex("""\b(?:season|series)\s*\d{1,2}\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bs\d{1,2}(?!e\d)\b""", RegexOption.IGNORE_CASE),
+            Regex("""\b(?:disc|disk|part|dvd|vol|volume)\s*\.?\s*\d{1,2}\b""", RegexOption.IGNORE_CASE),
+            Regex("""\bd\d{1,2}\b""", RegexOption.IGNORE_CASE),
+            Regex("""\b(?:complete\s+series|dvd|iso|ntsc|pal|r[0-6]|region\s*[0-6]|widescreen|fullscreen|ws|fs|unrated|extended|remux|rip|dvdrip|video|title)\b""", RegexOption.IGNORE_CASE)
+        )
+        private val GENERIC_CONTAINER_EXACT = setOf(
+            "my drive", "drive", "tv", "tv shows", "shows", "shows and movies",
+            "series", "videos", "movies", "media", "isos", "iso", "dvd", "dvds",
+            "specials", "extras", "video_ts"
+        )
+        private val GENERIC_CONTAINER_REGEX = Regex(
+            """^(?:season(?:\s+.*|\d+)?|s\s*\d+|series\s*\d+|disc\s*\d+|disk\s*\d+|dvd(?:\s*\d+)?|part\s*\d+|vol(?:ume)?\.?\s*\d+)$""",
+            RegexOption.IGNORE_CASE
+        )
+        private val GENERIC_QUERY_TOKENS = setOf(
+            "part", "disc", "disk", "dvd", "season", "s", "series", "vol", "volume",
+            "video", "rip", "title", "iso", "ntsc", "pal", "r1", "r2", "r3", "r4",
+            "ws", "fs", "full", "wide", "widescreen", "fullscreen", "d", "complete"
+        )
+        private val SHORT_SD_TOKEN_REGEX = Regex("""^[sd]\d{1,2}$""")
+        private val MATCH_STOP_WORDS = setOf(
+            "the", "a", "an", "of", "and", "to", "in", "on", "for", "at", "by",
+            "part", "disc", "disk", "dvd", "season", "series", "vol", "volume",
+            "iso", "ntsc", "pal", "video", "rip", "title", "movies", "shows",
+            "one", "two", "three", "four", "ii", "iii", "iv", "complete", "edition"
         )
 
         private val SEASON_NAME_REGEX = Regex(

@@ -231,7 +231,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 val initial = files.map { file ->
                     MediaItem(
                         file = file,
-                        parsed = metadataService.parseFilename(file.name, file.folderName),
+                        parsed = metadataService.parseFilename(file.name, file.folderName, file.parentFolderNames),
                         metadata = null
                     )
                 }
@@ -1426,6 +1426,17 @@ private fun ShowTvCard(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
+        if (group.items.size == 1 && group.items[0].isIso) {
+            val single = group.items[0]
+            Text(
+                text = single.discLabel?.let { "$it • DVD ISO" } ?: "DVD ISO",
+                color = Color(0xFFFBBF24),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -1596,7 +1607,13 @@ private fun EpisodeTvRow(
                     }
                 }
                 (item.episodeCode ?: item.discLabel)?.let { code ->
-                    Text(code, color = Color(0xFF60A5FA), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    val label = if (item.isIso && item.episodeCode == null) "$code • DVD ISO" else code
+                    Text(
+                        text = label,
+                        color = if (item.isIso) Color(0xFFFBBF24) else Color(0xFF60A5FA),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 item.file.formattedSize?.let { size ->
                     Text(size, color = Color(0xFF9CA3AF), fontSize = 12.sp)
