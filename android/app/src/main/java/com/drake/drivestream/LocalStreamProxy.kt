@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -33,7 +34,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
     private val authManager = AuthManager.getInstance(appContext)
     private val client = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .retryOnConnectionFailure(true)
@@ -42,6 +43,8 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
     private val serverLock = Any()
     private val connCounter = AtomicLong(0L)
     private val hlsCounter = AtomicLong(0L)
+    private val activeSockets = ConcurrentHashMap<Long, Socket>()
+    private val activeCalls = ConcurrentHashMap<Long, Call>()
 
     // 1 MB aligned LRU block cache (max 48 MB total) for fast DVD ISO random-access reads
     private val cacheLock = Object()
@@ -164,6 +167,18 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
             isoAllPgcsCache.clear()
             cacheLock.notifyAll()
         }
+    }
+
+    // Close in-flight proxy sockets and upstream Drive calls immediately so LibVLC stop() never hangs.
+    fun abortActiveStreams() {
+        activeCalls.values.toList().forEach { call ->
+            runCatching { call.cancel() }
+        }
+        activeCalls.clear()
+        activeSockets.values.toList().forEach { sock ->
+            runCatching { sock.close() }
+        }
+        activeSockets.clear()
     }
 
     suspend fun scanDiscCatalog(fileId: String): DvdDiscCatalog = withContext(Dispatchers.IO) {
@@ -430,7 +445,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
             try {
                 val clientConn = socket.accept()
                 val id = connCounter.incrementAndGet()
-                Thread({ handleConnection(clientConn) }, "DriveProxy-Conn-$id").apply {
+                Thread({ handleConnection(id, clientConn) }, "DriveProxy-Conn-$id").apply {
                     isDaemon = true
                     start()
                 }
@@ -444,7 +459,8 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
         }
     }
 
-    private fun handleConnection(clientConn: Socket) {
+    private fun handleConnection(connId: Long, clientConn: Socket) {
+        activeSockets[connId] = clientConn
         clientConn.use { socket ->
             try {
                 socket.soTimeout = 15_000
@@ -476,12 +492,12 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
                 }
 
                 if (rawTarget.startsWith("/hls")) {
-                    handleHlsProxy(socket, method, rawTarget, headers)
+                    handleHlsProxy(connId, socket, method, rawTarget, headers)
                     return
                 }
 
                 extractPgcRoute(rawTarget)?.let { pgcRoute ->
-                    handleIsoPgcVob(socket, method, pgcRoute, headers["range"])
+                    handleIsoPgcVob(connId, socket, method, pgcRoute, headers["range"])
                     return
                 }
 
@@ -491,16 +507,20 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
                     return
                 }
 
-                handleDriveStream(socket, method, target, headers["range"])
+                handleDriveStream(connId, socket, method, target, headers["range"])
             } catch (_: IOException) {
                 // Client (LibVLC) frequently closes a range socket early when probing headers/IFOs.
             } catch (e: Exception) {
                 _lastProxyStatus.value = "Proxy :$PORT -> Error: ${e.message ?: e.javaClass.simpleName}"
+            } finally {
+                activeCalls.remove(connId)
+                activeSockets.remove(connId)
             }
         }
     }
 
     private fun handleDriveStream(
+        connId: Long,
         socket: Socket,
         method: String,
         target: StreamTarget,
@@ -584,25 +604,31 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
                 .build()
 
             var retry = false
-            client.newCall(req).execute().use { response ->
-                if (response.code == 401 && attempt == 0) {
-                    retry = true
-                    return@use
+            val call = client.newCall(req)
+            activeCalls[connId] = call
+            try {
+                call.execute().use { response ->
+                    if (response.code == 401 && attempt == 0) {
+                        retry = true
+                        return@use
+                    }
+                    val totalFromResp = parseTotalFromContentRange(response.header("Content-Range"))
+                        ?: if (response.code == 200) response.header("Content-Length")?.toLongOrNull() else null
+                    if (totalFromResp != null && totalFromResp > 0L) {
+                        recordFileSize(target.fileId, totalFromResp)
+                    }
+                    forwardBinaryResponse(
+                        socket = socket,
+                        method = method,
+                        response = response,
+                        fallbackContentType = fallbackContentType,
+                        label = if (target.isIso) "ISO" else "Drive",
+                        logContentSize = true,
+                        contentTypeOverride = contentTypeOverride
+                    )
                 }
-                val totalFromResp = parseTotalFromContentRange(response.header("Content-Range"))
-                    ?: if (response.code == 200) response.header("Content-Length")?.toLongOrNull() else null
-                if (totalFromResp != null && totalFromResp > 0L) {
-                    recordFileSize(target.fileId, totalFromResp)
-                }
-                forwardBinaryResponse(
-                    socket = socket,
-                    method = method,
-                    response = response,
-                    fallbackContentType = fallbackContentType,
-                    label = if (target.isIso) "ISO" else "Drive",
-                    logContentSize = true,
-                    contentTypeOverride = contentTypeOverride
-                )
+            } finally {
+                activeCalls.remove(connId, call)
             }
             if (!retry) return
             attempt += 1
@@ -640,6 +666,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
     }
 
     private fun handleHlsProxy(
+        connId: Long,
         socket: Socket,
         method: String,
         rawTarget: String,
@@ -687,7 +714,10 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
 
         socket.soTimeout = 0
 
-        client.newCall(reqBuilder.build()).execute().use { response ->
+        val call = client.newCall(reqBuilder.build())
+        activeCalls[connId] = call
+        try {
+            call.execute().use { response ->
             val statusCode = response.code
             if (!response.isSuccessful && statusCode != 206) {
                 _lastProxyStatus.value = "Proxy :$PORT -> HLS HTTP $statusCode"
@@ -767,6 +797,9 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
                 logContentSize = false,
                 bodyStreamOverride = peekStream
             )
+            }
+        } finally {
+            activeCalls.remove(connId, call)
         }
     }
 
@@ -928,6 +961,7 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
     }
 
     private fun handleIsoPgcVob(
+        connId: Long,
         socket: Socket,
         method: String,
         route: PgcRoute,
@@ -1016,21 +1050,27 @@ class LocalStreamProxy private constructor(private val appContext: Context) {
                     .get()
                     .build()
                 var retry = false
-                client.newCall(req).execute().use { response ->
-                    if (response.code == 401 && attempt == 0) {
-                        retry = true
-                        return@use
+                val call = client.newCall(req)
+                activeCalls[connId] = call
+                try {
+                    call.execute().use { response ->
+                        if (response.code == 401 && attempt == 0) {
+                            retry = true
+                            return@use
+                        }
+                        if (!response.isSuccessful && response.code != 206) {
+                            return
+                        }
+                        val stream = response.body?.byteStream() ?: return
+                        while (true) {
+                            val n = stream.read(buffer)
+                            if (n < 0) break
+                            if (n > 0) out.write(buffer, 0, n)
+                        }
+                        sliceDone = true
                     }
-                    if (!response.isSuccessful && response.code != 206) {
-                        return
-                    }
-                    val stream = response.body?.byteStream() ?: return
-                    while (true) {
-                        val n = stream.read(buffer)
-                        if (n < 0) break
-                        if (n > 0) out.write(buffer, 0, n)
-                    }
-                    sliceDone = true
+                } finally {
+                    activeCalls.remove(connId, call)
                 }
                 if (retry) attempt += 1 else if (!sliceDone) return
             }

@@ -107,6 +107,7 @@ import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
 import org.videolan.libvlc.util.VLCVideoLayout
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 data class PlayerEpisode(
@@ -254,6 +255,11 @@ fun VlcPlayerScreen(
         )
     }
     val mediaPlayer = remember(libVlc) { MediaPlayer(libVlc) }
+    val vlcExecutor = remember(libVlc) {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "VLC-Control").apply { isDaemon = true }
+        }
+    }
 
     val currentIndex = queue.indexOfFirst { it.id == currentEpisode.id }
     val hasPrev = currentIndex > 0
@@ -480,7 +486,7 @@ fun VlcPlayerScreen(
                 proxy.clearCache()
             }
         }
-        mediaPlayer.stop()
+        proxy.abortActiveStreams()
         releaseActiveExoPlayer()
 
         val isNativeMenu = episode.isIso && !episode.isPgcVirtualStream
@@ -544,6 +550,7 @@ fun VlcPlayerScreen(
         }
 
         if (effectiveEngine == DriveVideoEngine.EXOPLAYER) {
+            vlcExecutor.execute { runCatching { mediaPlayer.stop() } }
             val renderersFactory = DefaultRenderersFactory(context)
                 .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
                 .setEnableDecoderFallback(true)
@@ -628,13 +635,24 @@ fun VlcPlayerScreen(
                 addOption(":dvdnav-menu")
             }
         }
-        mediaPlayer.media = media
-        media.release()
-        // Keep SPU enabled only for native DVD menus so menu highlight cursors stay visible.
-        if (!isNativeMenu) {
-            mediaPlayer.spuTrack = -1
+        vlcExecutor.execute {
+            if (isPlayerDisposed) {
+                runCatching { media.release() }
+                return@execute
+            }
+            runCatching { mediaPlayer.stop() }
+            if (isPlayerDisposed) {
+                runCatching { media.release() }
+                return@execute
+            }
+            mediaPlayer.media = media
+            media.release()
+            // Keep SPU enabled only for native DVD menus so menu highlight cursors stay visible.
+            if (!isNativeMenu) {
+                mediaPlayer.spuTrack = -1
+            }
+            mediaPlayer.play()
         }
-        mediaPlayer.play()
     }
 
     fun toggleEngine() {
@@ -672,6 +690,9 @@ fun VlcPlayerScreen(
 
                     MediaPlayer.Event.Buffering -> {
                         statusMessage = "Buffering ${event.buffering.toInt()}%…"
+                        if (event.buffering >= 100f) {
+                            isLoading = false
+                        }
                     }
 
                     MediaPlayer.Event.Playing -> {
@@ -791,15 +812,20 @@ fun VlcPlayerScreen(
         onDispose {
             isPlayerDisposed = true
             persistAndSyncProgress()
+            releaseActiveExoPlayer()
+            mediaPlayer.setEventListener(null)
+            // Abort proxy sockets first so LibVLC input_Close returns quickly, and run stop/release off main thread.
+            proxy.abortActiveStreams()
             if (currentEpisode.clearProxyOnClose) {
                 proxy.clearCache()
             }
-            releaseActiveExoPlayer()
-            mediaPlayer.setEventListener(null)
-            mediaPlayer.stop()
-            mediaPlayer.detachViews()
-            mediaPlayer.release()
-            libVlc.release()
+            runCatching { mediaPlayer.detachViews() }
+            vlcExecutor.execute {
+                runCatching { mediaPlayer.stop() }
+                runCatching { mediaPlayer.release() }
+                runCatching { libVlc.release() }
+            }
+            vlcExecutor.shutdown()
         }
     }
 
@@ -1007,11 +1033,6 @@ fun VlcPlayerScreen(
                 modifier = Modifier.fillMaxSize()
             )
         } else {
-            DisposableEffect(mediaPlayer) {
-                onDispose {
-                    mediaPlayer.detachViews()
-                }
-            }
             AndroidView(
                 factory = { viewCtx ->
                     VLCVideoLayout(viewCtx).also { layout ->
